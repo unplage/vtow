@@ -1,0 +1,173 @@
+/**
+ * Progressive Web App integration: install prompt, service-worker updates,
+ * share targets and manifest shortcuts.
+ */
+import { t } from './i18n.js';
+import { showToast } from './ui.js';
+
+let deferredPrompt = null;
+const listeners = new Set();
+
+function notify(event, detail) {
+  listeners.forEach((fn) => {
+    try {
+      fn(event, detail);
+    } catch (err) {
+      console.error(`pwa listener failed for "${event}":`, err);
+    }
+  });
+}
+
+export function onPwaEvent(event, handler) {
+  listeners.add((evt, detail) => {
+    if (evt === event) handler(detail);
+  });
+}
+
+/**
+ * Registers the service worker and surfaces update notifications.
+ */
+export function registerServiceWorker() {
+  if (!('serviceWorker' in navigator)) return Promise.resolve(null);
+
+  return navigator.serviceWorker
+    .register(new URL('../sw.js', import.meta.url), { scope: './' })
+    .then((registration) => {
+      registration.addEventListener('updatefound', () => {
+        const installing = registration.installing;
+        if (!installing) return;
+        installing.addEventListener('statechange', () => {
+          if (installing.state === 'installed' && navigator.serviceWorker.controller) {
+            notify('update-available', { registration });
+          }
+        });
+      });
+
+      // Pick up a waiting worker that was installed in a previous session.
+      if (registration.waiting && navigator.serviceWorker.controller) {
+        notify('update-available', { registration });
+      }
+
+      let reloading = false;
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (reloading) return;
+        reloading = true;
+        window.location.reload();
+      });
+
+      return registration;
+    })
+    .catch((err) => {
+      console.error('Service worker registration failed:', err);
+      return null;
+    });
+}
+
+/** Activates a waiting service worker (triggers controllerchange -> reload). */
+export function applyUpdate(registration) {
+  if (!registration || !registration.waiting) {
+    window.location.reload();
+    return;
+  }
+  registration.waiting.postMessage({ type: 'SKIP_WAITING' });
+}
+
+/**
+ * Captures the install prompt so the UI can offer an install button.
+ */
+export function watchInstallPrompt() {
+  window.addEventListener('beforeinstallprompt', (event) => {
+    event.preventDefault();
+    deferredPrompt = event;
+    notify('install-available', {});
+  });
+
+  window.addEventListener('appinstalled', () => {
+    deferredPrompt = null;
+    notify('installed', {});
+    showToast(t('installed'));
+  });
+}
+
+export function canInstall() {
+  return !!deferredPrompt;
+}
+
+export async function promptInstall() {
+  if (!deferredPrompt) return false;
+  deferredPrompt.prompt();
+  const { outcome } = await deferredPrompt.userChoice;
+  deferredPrompt = null;
+  notify('install-dismissed', { outcome });
+  return outcome === 'accepted';
+}
+
+/** Handles manifest shortcut / share-target entry points. */
+export function handleLaunchParams() {
+  const params = new URLSearchParams(window.location.search);
+  const action = params.get('action');
+  if (!action) return null;
+  // Clean the URL so a reload does not re-trigger the action.
+  const clean = new URL(window.location.href);
+  clean.searchParams.delete('action');
+  window.history.replaceState({}, '', clean.toString());
+  return action;
+}
+
+const SHARE_CACHE = 'vtow-share';
+const SHARE_AUDIO_KEY = '/__vtow_shared_audio__';
+const SHARE_TEXT_KEY = '/__vtow_shared_text__';
+
+/**
+ * Retrieves (and removes) a file that another app shared with this one.
+ * The service worker stores it while handling the POST share request.
+ */
+export async function consumeSharedFile() {
+  if (!('caches' in window)) return null;
+  try {
+    const cache = await caches.open(SHARE_CACHE);
+    const response = await cache.match(SHARE_AUDIO_KEY);
+    if (!response) return null;
+    const blob = await response.blob();
+    await cache.delete(SHARE_AUDIO_KEY);
+    await cache.delete(SHARE_TEXT_KEY);
+    return blob;
+  } catch (err) {
+    console.warn('读取分享文件失败:', err);
+    return null;
+  }
+}
+
+/**
+ * Handles files opened through the "open with" file handler / launch queue.
+ */
+export function watchLaunchQueue(onFiles) {
+  if (!('launchQueue' in window) || !('setConsumer' in window.launchQueue)) return;
+  window.launchQueue.setConsumer(async (params) => {
+    try {
+      if (params?.files?.length) {
+        const files = [];
+        for (const handle of params.files) {
+          files.push(await handle.getFile());
+        }
+        if (files.length) onFiles(files[0]);
+        return;
+      }
+      if (params?.targetURL) {
+        const url = new URL(params.targetURL, window.location.href);
+        const shared = url.searchParams.get('file');
+        if (shared) onFiles(null, shared);
+      }
+    } catch (err) {
+      console.warn('launchQueue 处理失败:', err);
+    }
+  });
+}
+
+/** True when the app is running as an installed PWA. */
+export function isStandalone() {
+  return (
+    window.matchMedia('(display-mode: standalone)').matches ||
+    window.navigator.standalone === true
+  );
+}

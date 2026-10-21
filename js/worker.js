@@ -1,365 +1,430 @@
-const __originalFetch = globalThis.fetch;
+/**
+ * Local inference worker.
+ *
+ * Runs Transformers.js in a dedicated thread so the UI never blocks. The
+ * engine and the ONNX Runtime WASM binary are served from `vendor/`, so the
+ * first successful load is enough to make local transcription work offline.
+ */
 
-let _cacheDb = null;
-let _cacheDbReady = false;
-const _cacheQueue = [];
+const BASE_URL = new URL('../', import.meta.url);
+const VENDOR_DIR = new URL('vendor/transformers/', BASE_URL);
+const MODELS_DIR = new URL('models/', BASE_URL);
 
-function _initCacheDb() {
-  if (_cacheDbReady) return Promise.resolve();
-  if (_cacheQueue.length > 0) {
-    return new Promise((resolve) => _cacheQueue.push(resolve));
-  }
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.open('vtw-model-cache', 1);
-    req.onupgradeneeded = (e) => {
-      const db = e.target.result;
-      if (!db.objectStoreNames.contains('files')) {
-        db.createObjectStore('files', { keyPath: 'url' });
+// The vendored bundle reads this before initialising the ONNX backend.
+globalThis.__VTW_WASM_PATHS__ = VENDOR_DIR.href;
+globalThis.__VTW_WASM_THREADS__ = self.crossOriginIsolated
+  ? Math.min(4, navigator.hardwareConcurrency || 2)
+  : 1;
+
+/* ------------------------------------------------------------------ */
+/* Resumable model cache                                               */
+/* ------------------------------------------------------------------ */
+
+const CACHE_DB = 'vtw-model-cache';
+const CACHE_STORE = 'files';
+
+let cacheDbPromise = null;
+
+function openCacheDb() {
+  if (cacheDbPromise) return cacheDbPromise;
+  cacheDbPromise = new Promise((resolve, reject) => {
+    const req = indexedDB.open(CACHE_DB, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(CACHE_STORE)) {
+        db.createObjectStore(CACHE_STORE, { keyPath: 'url' });
       }
     };
-    req.onsuccess = (e) => {
-      _cacheDb = e.target.result;
-      _cacheDbReady = true;
-      const q = _cacheQueue.splice(0);
-      q.forEach(fn => fn());
-      resolve();
-    };
-    req.onerror = () => {
-      _cacheDbReady = true;
-      const q = _cacheQueue.splice(0);
-      q.forEach(fn => fn());
-      reject(new Error('无法打开模型缓存'));
-    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('无法打开模型缓存'));
+  }).catch((err) => {
+    cacheDbPromise = null;
+    throw err;
   });
+  return cacheDbPromise;
 }
 
-async function _cacheGet(url) {
+async function cacheGet(url) {
   try {
-    await _initCacheDb();
-    return new Promise((resolve) => {
-      const tx = _cacheDb.transaction('files', 'readonly');
-      const req = tx.objectStore('files').get(url);
+    const db = await openCacheDb();
+    return await new Promise((resolve) => {
+      const req = db.transaction(CACHE_STORE, 'readonly').objectStore(CACHE_STORE).get(url);
       req.onsuccess = () => resolve(req.result || null);
       req.onerror = () => resolve(null);
     });
-  } catch { return null; }
+  } catch {
+    return null;
+  }
 }
 
-async function _cachePut(url, data, totalSize, complete) {
+async function cachePut(url, data, totalSize, complete) {
   try {
-    await _initCacheDb();
-    return new Promise((resolve, reject) => {
-      const tx = _cacheDb.transaction('files', 'readwrite');
-      tx.objectStore('files').put({
+    const db = await openCacheDb();
+    await new Promise((resolve) => {
+      const tx = db.transaction(CACHE_STORE, 'readwrite');
+      tx.objectStore(CACHE_STORE).put({
         url,
         data,
         size: data.byteLength,
         totalSize: totalSize || data.byteLength,
         complete: !!complete,
-        downloadedAt: Date.now()
+        downloadedAt: Date.now(),
       });
       tx.oncomplete = resolve;
-      tx.onerror = (e) => reject(e.target.error);
+      tx.onerror = resolve;
+      tx.onabort = resolve;
     });
-  } catch { /* silent */ }
+  } catch { /* cache is best-effort */ }
 }
 
-function _mimeFromUrl(url) {
+async function cacheDelete(modelId) {
+  try {
+    const db = await openCacheDb();
+    const files = await new Promise((resolve) => {
+      const req = db.transaction(CACHE_STORE, 'readonly').objectStore(CACHE_STORE).getAll();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => resolve([]);
+    });
+    await new Promise((resolve) => {
+      const tx = db.transaction(CACHE_STORE, 'readwrite');
+      const store = tx.objectStore(CACHE_STORE);
+      files.filter((f) => f.url.includes(modelId)).forEach((f) => store.delete(f.url));
+      tx.oncomplete = resolve;
+      tx.onerror = resolve;
+    });
+  } catch { /* ignore */ }
+}
+
+function mimeFromUrl(url) {
   if (url.endsWith('.json')) return 'application/json';
   if (url.endsWith('.txt')) return 'text/plain';
+  if (url.endsWith('.onnx')) return 'application/octet-stream';
   return 'application/octet-stream';
 }
 
-globalThis.fetch = async function (input, init) {
-  const urlStr = (typeof input === 'string' ? input : (input instanceof Request ? input.url : null));
-  if (!urlStr || (!urlStr.includes('huggingface.co') && !urlStr.endsWith('.onnx'))) {
-    return __originalFetch(input, init);
-  }
+/**
+ * Wraps fetch so that remote model files are streamed to disk and can resume
+ * after an interrupted download. Only remote Hugging Face URLs are touched --
+ * same-origin local model files must not be duplicated into this cache.
+ */
+function installResumableFetch() {
+  if (globalThis.__vtwFetchPatched) return;
+  globalThis.__vtwFetchPatched = true;
 
-  try {
-    const cached = await _cacheGet(urlStr);
-    if (cached && cached.complete && cached.data && cached.data.byteLength > 0) {
-      self.postMessage({ type: 'download-progress', url: urlStr, loaded: cached.data.byteLength, total: cached.data.byteLength });
-      return new Response(cached.data, {
-        status: 200,
-        headers: { 'Content-Type': _mimeFromUrl(urlStr), 'Content-Length': String(cached.data.byteLength) }
-      });
-    }
+  const originalFetch = globalThis.fetch.bind(globalThis);
 
-    const startByte = (cached && cached.data) ? cached.data.byteLength : 0;
-    const fetchOpts = { ...(init || {}) };
-    if (startByte > 0) {
-      fetchOpts.headers = { ...(fetchOpts.headers || {}), 'Range': `bytes=${startByte}-` };
-    }
+  globalThis.fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof Request ? input.url : '';
+    const isRemoteModel = /^https:\/\/(huggingface\.co|cdn-lfs\.|cas-bridge\.xethub\.hf\.co)/.test(url);
+    if (!isRemoteModel) return originalFetch(input, init);
 
-    const response = await __originalFetch(input, fetchOpts);
-    if (response.status === 404) return response;
+    try {
+      const cached = await cacheGet(url);
+      if (cached && cached.complete && cached.data && cached.data.byteLength > 0) {
+        self.postMessage({
+          type: 'download-progress',
+          url,
+          loaded: cached.data.byteLength,
+          total: cached.data.byteLength,
+        });
+        return new Response(cached.data, {
+          status: 200,
+          headers: {
+            'Content-Type': mimeFromUrl(url),
+            'Content-Length': String(cached.data.byteLength),
+          },
+        });
+      }
 
-    const totalSize = (() => {
-      if (cached && cached.totalSize) return cached.totalSize;
-      const cl = parseInt(response.headers.get('Content-Length') || '0');
-      return startByte + cl || 0;
-    })();
+      const startByte = cached && cached.data ? cached.data.byteLength : 0;
+      const options = { ...(init || {}) };
+      if (startByte > 0) {
+        options.headers = { ...(options.headers || {}), Range: `bytes=${startByte}-` };
+      }
 
-    if (startByte > 0 && response.status === 206) {
-      const newData = await response.arrayBuffer();
-      const combined = new Uint8Array(startByte + newData.byteLength);
-      combined.set(new Uint8Array(cached.data), 0);
-      combined.set(new Uint8Array(newData), startByte);
-      const full = combined.buffer;
-      await _cachePut(urlStr, full, totalSize, true);
-      self.postMessage({ type: 'download-progress', url: urlStr, loaded: totalSize, total: totalSize });
+      const response = await originalFetch(input, options);
+      if (response.status === 404) return response;
+
+      const contentLength = parseInt(response.headers.get('Content-Length') || '0', 10);
+      const totalSize = (cached && cached.totalSize) || startByte + contentLength || 0;
+
+      if (startByte > 0 && response.status === 206) {
+        const newData = await response.arrayBuffer();
+        const combined = new Uint8Array(startByte + newData.byteLength);
+        combined.set(new Uint8Array(cached.data), 0);
+        combined.set(new Uint8Array(newData), startByte);
+        const full = combined.buffer;
+        await cachePut(url, full, totalSize, true);
+        self.postMessage({ type: 'download-progress', url, loaded: full.byteLength, total: full.byteLength });
+        return new Response(full, {
+          status: 200,
+          headers: { 'Content-Type': mimeFromUrl(url), 'Content-Length': String(full.byteLength) },
+        });
+      }
+
+      if (!response.body) return response;
+
+      const reader = response.body.getReader();
+      const parts = [];
+      let loaded = 0;
+      let lastSave = 0;
+
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        parts.push(value);
+        loaded += value.byteLength;
+        self.postMessage({
+          type: 'download-progress',
+          url,
+          loaded: startByte + loaded,
+          total: totalSize,
+        });
+
+        // Checkpoint every 8 MB so an interrupted download can resume.
+        if (loaded - lastSave > 8 * 1024 * 1024) {
+          const partial = await new Blob(parts).arrayBuffer();
+          await cachePut(url, partial, totalSize, false);
+          lastSave = loaded;
+        }
+      }
+
+      const full = await new Blob(parts).arrayBuffer();
+      await cachePut(url, full, totalSize, true);
+      self.postMessage({ type: 'download-progress', url, loaded: full.byteLength, total: full.byteLength });
+
       return new Response(full, {
         status: 200,
-        headers: { 'Content-Type': _mimeFromUrl(urlStr), 'Content-Length': String(full.byteLength) }
+        headers: { 'Content-Type': mimeFromUrl(url), 'Content-Length': String(full.byteLength) },
       });
+    } catch (err) {
+      console.warn('model download failed, falling back to plain fetch:', err);
+      return originalFetch(input, init);
     }
-
-    const reader = response.body.getReader();
-    const parts = [];
-    let loaded = 0;
-    let lastSave = 0;
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      parts.push(value);
-      loaded += value.byteLength;
-      self.postMessage({ type: 'download-progress', url: urlStr, loaded: startByte + loaded, total: totalSize });
-
-      if (loaded - lastSave > 5 * 1024 * 1024) {
-        const partial = new Blob(parts);
-        const buf = await partial.arrayBuffer();
-        await _cachePut(urlStr, buf, totalSize, false);
-        lastSave = loaded;
-      }
-    }
-
-    const blob = new Blob(parts);
-    const fullBuf = await blob.arrayBuffer();
-    await _cachePut(urlStr, fullBuf, totalSize, true);
-    self.postMessage({ type: 'download-progress', url: urlStr, loaded: totalSize, total: totalSize });
-
-    return new Response(fullBuf, {
-      status: 200,
-      headers: { 'Content-Type': _mimeFromUrl(urlStr), 'Content-Length': String(fullBuf.byteLength) }
-    });
-  } catch (err) {
-    return __originalFetch(input, init);
-  }
-};
-
-let createPipeline = null;
-let env = null;
-let modelId = 'Xenova/whisper-base';
-let asrPipeline = null;
-let _loadToken = 0;
-let _transcribeQueue = [];
-let _transcribing = false;
-let _t2sConverter = null;
-
-const CDN_URL = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.5/+esm';
-const CDN_FALLBACK = 'https://unpkg.com/@huggingface/transformers@3.7.5/+esm';
-const ORT_WASM_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.17.3/dist/';
-const ORT_WASM_FALLBACK = 'https://unpkg.com/onnxruntime-web@1.17.3/dist/';
-const OPENCC_CDN = 'https://cdn.jsdelivr.net/npm/opencc-js@1.4.1/dist/esm/full.js';
-
-async function loadLibrary() {
-  try {
-    const mod = await import(CDN_URL);
-    createPipeline = mod.pipeline;
-    env = mod.env;
-  } catch (e) {
-    const mod = await import(CDN_FALLBACK);
-    createPipeline = mod.pipeline;
-    env = mod.env;
-  }
+  };
 }
 
-async function loadOpenCC() {
-  if (_t2sConverter) return;
-  try {
-    const OpenCC = await import(OPENCC_CDN);
-    _t2sConverter = OpenCC.Converter({ from: 'tw', to: 'cn' });
-  } catch (e) {
-    console.warn('OpenCC 加载失败，跳过繁简转换:', e);
+/* ------------------------------------------------------------------ */
+/* Engine                                                             */
+/* ------------------------------------------------------------------ */
+
+let enginePromise = null;
+let asrPipeline = null;
+let currentModelId = null;
+let loadToken = 0;
+let openccConverter = null;
+
+const OPENCC_URL = new URL('vendor/opencc/opencc.esm.js', BASE_URL).href;
+
+async function loadEngine() {
+  if (!enginePromise) {
+    enginePromise = (async () => {
+      installResumableFetch();
+      const mod = await import(new URL('vendor/transformers/transformers.bundle.js', BASE_URL).href);
+      mod.env.allowLocalModels = true;
+      mod.env.allowRemoteModels = true;
+      mod.env.useBrowserCache = true;
+      return mod;
+    })();
   }
+  return enginePromise;
+}
+
+/** Traditional -> Simplified Chinese conversion, when the helper is available. */
+async function loadOpenCC() {
+  if (openccConverter !== null) return openccConverter;
+  try {
+    const mod = await import(OPENCC_URL);
+    openccConverter = mod.Converter({ from: 'tw', to: 'cn' });
+  } catch (err) {
+    console.warn('OpenCC unavailable, skipping traditional->simplified conversion:', err);
+    openccConverter = false;
+  }
+  return openccConverter;
 }
 
 function toSimplified(text) {
-  return _t2sConverter ? _t2sConverter(text) : text;
+  if (!text || !openccConverter) return text;
+  try {
+    return openccConverter(text);
+  } catch {
+    return text;
+  }
 }
 
+/** Collapses the repeated-token hallucination Whisper sometimes emits. */
 function filterHallucinations(text) {
   if (!text) return text;
-  return text.replace(/(.{2,})\1{2,}/g, '$1');
+  return text.replace(/(.{2,}?)\1{2,}/g, '$1');
 }
 
+/** Adds a terminal punctuation mark when the model omitted one. */
 function restorePunctuation(text, lang) {
   if (!text || !text.trim()) return text;
-  text = text.trim();
-  if (lang === 'zh-CN' || lang === 'zh' || lang === null) {
-    if (!/[。！？，、；：…]$/.test(text)) text += '。';
+  let out = text.trim();
+  if (lang === 'zh-CN' || lang === 'zh') {
+    if (!/[。！？，、；：…]$/.test(out)) out += '。';
   } else if (lang === 'en-US' || lang === 'en') {
-    if (!/[.!?,;:…]$/.test(text)) text += '.';
+    if (!/[.!?,;:…]$/.test(out)) out += '.';
   }
-  return text;
+  return out;
 }
 
-function isDownloadable(id) {
-  return id.includes('whisper-small') || id.includes('large-v3-turbo');
+function isDownloadableModel(id) {
+  return !!id && (id.includes('whisper-small') || id.includes('large-v3-turbo'));
 }
 
-function configureEnv() {
-  const downloadable = isDownloadable(modelId);
-  env.allowRemoteModels = downloadable;
-  env.allowLocalModels = !downloadable;
-  if (!downloadable) {
-    const modelsDir = self.location.pathname.replace(/\/js\/[^/]+$/, '/models/');
-    env.localModelPath = modelsDir;
-  }
-  env.backends = {
-    onnx: {
-      wasm: {
-        wasmPaths: ORT_WASM_CDN
-      }
-    }
-  };
-}
-
-async function loadModel() {
-  await loadLibrary();
+async function loadModel(modelId) {
+  const { pipeline, env } = await loadEngine();
   await loadOpenCC();
-  configureEnv();
-  const downloadable = isDownloadable(modelId);
-  const opts = {
-    quantized: true,
-    progress_callback: (p) => {
-      if (p.status === 'progress' && p.total) {
-        self.postMessage({ type: 'model-progress', loaded: p.loaded, total: p.total });
-      } else if (p.status === 'done') {
-        self.postMessage({ type: 'model-ready' });
-      }
-    }
-  };
-  if (!downloadable) opts.local_files_only = true;
-  try {
-    asrPipeline = await createPipeline('automatic-speech-recognition', modelId, opts);
-  } catch (e) {
-    if (ORT_WASM_CDN) {
-      env.backends = { onnx: { wasm: { wasmPaths: ORT_WASM_FALLBACK } } };
-      asrPipeline = await createPipeline('automatic-speech-recognition', modelId, opts);
-    } else {
-      throw e;
-    }
+
+  const downloadable = isDownloadableModel(modelId);
+  env.allowLocalModels = !downloadable;
+  env.allowRemoteModels = downloadable;
+  if (!downloadable) {
+    env.localModelPath = MODELS_DIR.href;
   }
-  return asrPipeline;
+
+  const files = new Map();
+  const pipelineInstance = await pipeline('automatic-speech-recognition', modelId, {
+    // Pin the data type and device so the shipped `_quantized` weights are
+    // always the ones that get loaded, regardless of WebGPU availability.
+    dtype: 'q8',
+    device: 'wasm',
+    quantized: true,
+    local_files_only: !downloadable,
+    progress_callback: (info) => {
+      if (info.status === 'progress' && info.total) {
+        files.set(info.file, { loaded: info.loaded, total: info.total });
+        let loaded = 0;
+        let total = 0;
+        files.forEach((f) => {
+          loaded += f.loaded;
+          total += f.total;
+        });
+        self.postMessage({ type: 'model-progress', loaded, total });
+      } else if (info.status === 'done') {
+        self.postMessage({ type: 'model-ready' });
+      } else if (info.status === 'initiate' && info.file) {
+        self.postMessage({ type: 'model-file', file: info.file });
+      }
+    },
+  });
+
+  return pipelineInstance;
+}
+
+function normaliseLanguage(language) {
+  if (language === 'zh-CN' || language === 'zh') return 'zh';
+  if (language === 'en-US' || language === 'en') return 'en';
+  return null; // auto-detect
 }
 
 async function transcribeAudio(audioData, language) {
-  const lang = language === 'auto' ? null : language === 'zh-CN' ? 'zh' : language === 'en-US' ? 'en' : null;
   const result = await asrPipeline(audioData, {
-    language: lang,
+    language: normaliseLanguage(language),
     task: 'transcribe',
     return_timestamps: true,
+    // 0 disables the internal long-form chunker: callers already feed the
+    // model windows of at most 30 s, and chunking would duplicate speech at
+    // the seams.
+    chunk_length_s: 0,
   });
-  return result;
+
+  const lang = normaliseLanguage(language);
+  const text = toSimplified(filterHallucinations(restorePunctuation(result.text || '', language)));
+  const chunks = (result.chunks || [])
+    .filter((c) => c.text && c.text.trim())
+    .map((c) => {
+      const stamp = c.timestamp || [0, 0];
+      return {
+        start: stamp[0] ?? 0,
+        end: stamp[1] ?? stamp[0] ?? 0,
+        text: toSimplified(filterHallucinations(restorePunctuation(c.text, language))),
+      };
+    });
+
+  return { text, chunks, lang };
 }
 
-async function getCachedFiles(modelId) {
-  await _initCacheDb();
-  return new Promise((resolve) => {
-    const tx = _cacheDb.transaction('files', 'readonly');
-    const req = tx.objectStore('files').getAll();
-    req.onsuccess = () => {
-      const files = req.result || [];
-      resolve(files.filter(f => f.url.includes(modelId)).map(f => ({
-        url: f.url,
-        size: f.size,
-        complete: f.complete
-      })));
-    };
-    req.onerror = () => resolve([]);
-  });
-}
+/* ------------------------------------------------------------------ */
+/* Message loop                                                       */
+/* ------------------------------------------------------------------ */
 
-async function deleteCachedModel(modelId) {
-  const files = await getCachedFiles(modelId);
-  await _initCacheDb();
-  return new Promise((resolve) => {
-    const tx = _cacheDb.transaction('files', 'readwrite');
-    const store = tx.objectStore('files');
-    files.forEach(f => store.delete(f.url));
-    tx.oncomplete = resolve;
-    tx.onerror = resolve;
-  });
-}
+self.addEventListener('message', async (event) => {
+  const msg = event.data || {};
 
-async function _processTranscribeQueue() {
-  if (_transcribing || _transcribeQueue.length === 0) return;
-  _transcribing = true;
-  const msg = _transcribeQueue.shift();
-  try {
-    const result = await transcribeAudio(msg.audioData, msg.language);
-    const text = toSimplified(filterHallucinations(restorePunctuation(result.text, msg.language)));
-    const chunks = (result.chunks || []).map(c => ({
-      start: c.timestamp[0],
-      end: c.timestamp[1],
-      text: toSimplified(filterHallucinations(restorePunctuation(c.text, msg.language)))
-    }));
-    self.postMessage({ type: 'result', text, chunks, id: msg.id });
-  } catch (err) {
-    self.postMessage({ type: 'error', message: err.message, id: msg.id });
-  } finally {
-    _transcribing = false;
-    _processTranscribeQueue();
-  }
-}
-
-self.addEventListener('message', async (e) => {
-  const msg = e.data;
   switch (msg.type) {
-    case 'load':
-      modelId = msg.modelId || modelId;
-      const token = ++_loadToken;
+    case 'load': {
+      const token = ++loadToken;
+      const modelId = msg.modelId;
       try {
-        await loadModel();
-        if (_loadToken !== token) return;
-        self.postMessage({ type: 'loaded' });
+        self.postMessage({ type: 'model-loading', modelId });
+        const pipe = await loadModel(modelId);
+        if (token !== loadToken) return; // superseded by a newer request
+        asrPipeline = pipe;
+        currentModelId = modelId;
+        self.postMessage({ type: 'loaded', modelId });
       } catch (err) {
-        if (_loadToken !== token) return;
-        self.postMessage({ type: 'error', message: err.message });
+        if (token !== loadToken) return;
+        self.postMessage({ type: 'error', message: err?.message || String(err) });
       }
       break;
+    }
 
-    case 'transcribe':
-      _transcribeQueue.push(msg);
-      _processTranscribeQueue();
-      break;
-
-    case 'cancel':
-      if (msg.id) {
-        _transcribeQueue = _transcribeQueue.filter(m => m.id !== msg.id);
-      } else {
-        _transcribeQueue = [];
+    case 'transcribe': {
+      if (!asrPipeline) {
+        self.postMessage({ type: 'error', message: 'model-not-ready', id: msg.id });
+        return;
+      }
+      try {
+        const result = await transcribeAudio(msg.audioData, msg.language);
+        self.postMessage({ type: 'result', ...result, id: msg.id });
+      } catch (err) {
+        self.postMessage({ type: 'error', message: err?.message || String(err), id: msg.id });
       }
       break;
+    }
 
-    case 'set-model':
-      modelId = msg.modelId;
-      self.postMessage({ type: 'model-set', modelId });
+    case 'cancel': {
+      self.postMessage({ type: 'cancelled', id: msg.id });
       break;
+    }
 
-    case 'get-model-status':
-      const files = await getCachedFiles(modelId);
-      const total = files.reduce((s, f) => s + (f.size || 0), 0);
-      const complete = files.every(f => f.complete);
-      self.postMessage({ type: 'model-status', modelId, cached: files.length > 0, complete, totalBytes: total, files });
+    case 'get-model-status': {
+      const entries = await cacheGetEntries(msg.modelId);
+      const total = entries.reduce((sum, e) => sum + (e.size || 0), 0);
+      const complete = entries.length > 0 && entries.every((e) => e.complete);
+      self.postMessage({
+        type: 'model-status',
+        modelId: msg.modelId,
+        cached: entries.length > 0,
+        complete,
+        totalBytes: total,
+      });
       break;
+    }
 
-    case 'clear-model-cache':
-      await deleteCachedModel(msg.modelId || modelId);
-      self.postMessage({ type: 'model-cache-cleared', modelId: msg.modelId || modelId });
+    case 'clear-model-cache': {
+      await cacheDelete(msg.modelId || currentModelId);
+      self.postMessage({ type: 'model-cache-cleared', modelId: msg.modelId || currentModelId });
       break;
+    }
   }
 });
+
+async function cacheGetEntries(modelId) {
+  try {
+    const db = await openCacheDb();
+    const files = await new Promise((resolve) => {
+      const req = db.transaction(CACHE_STORE, 'readonly').objectStore(CACHE_STORE).getAll();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => resolve([]);
+    });
+    return files
+      .filter((f) => !modelId || f.url.includes(modelId))
+      .map((f) => ({ url: f.url, size: f.size, complete: f.complete }));
+  } catch {
+    return [];
+  }
+}

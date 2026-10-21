@@ -1,308 +1,480 @@
-import { getAllRecordings, searchRecordings, deleteRecording, updateRecording } from './storage.js';
-import { getString, getLang, escapeHtml, formatTime, formatDate } from './ui.js';
+/**
+ * History list: rendering, search, pagination, inline editing and export.
+ */
+import {
+  listRecordings,
+  getAudioBlob,
+  deleteRecording,
+  deleteAllRecordings,
+  updateRecording,
+} from './storage.js';
+import { t, getLang } from './i18n.js';
+import {
+  escapeHtml,
+  formatDuration,
+  formatSrtTime,
+  formatVttTime,
+  formatDateTime,
+  downloadFile,
+  debounce,
+  icon,
+} from './util.js';
+
+const PAGE_SIZE = 10;
 
 let currentPage = 1;
-const PAGE_SIZE = 10;
-let allRecords = [];
-let filteredRecords = [];
+let totalRecords = 0;
+let filters = { query: '', language: null, source: null };
+let searchInputEl = null;
 const activeAudio = new Map();
+/** Records currently rendered, keyed by id, so edits can be merged back. */
+const recordsById = new Map();
 
-export function initHistory() {
-  refreshHistory();
+function $(id) {
+  return document.getElementById(id);
+}
+
+function locale() {
+  return getLang() === 'en-US' ? 'en-US' : 'zh-CN';
+}
+
+function languageLabel(code) {
+  if (code === 'zh-CN') return '中文';
+  if (code === 'en-US') return 'English';
+  return t('langAuto');
+}
+
+function sourceLabel(source) {
+  return source === 'upload' ? t('sourceUpload') : t('sourceMic');
+}
+
+function modelLabel(model) {
+  if (!model) return '—';
+  return String(model).replace('Xenova/', '');
+}
+
+function renderSegmentList(rec) {
+  const segs = rec.segments || [];
+  if (!segs.length) {
+    return `<div class="history-seg"><span class="history-seg-text">${escapeHtml(rec.transcript) || escapeHtml(t('noText'))}</span></div>`;
+  }
+  return segs
+    .map(
+      (s) => `<div class="history-seg">
+        <span class="history-seg-time">${formatDuration(s.start)}–${formatDuration(s.end)}</span>
+        <span class="history-seg-text" data-seg-index="${segs.indexOf(s)}">${escapeHtml(s.text)}</span>
+      </div>`
+    )
+    .join('');
+}
+
+function renderItem(rec) {
+  const id = Number(rec.id);
+  const date = formatDateTime(rec.timestamp, locale());
+  const playing = activeAudio.has(id) && !activeAudio.get(id).audio.paused;
+
+  return `
+  <article class="history-item" data-id="${id}">
+    <div class="history-meta">
+      <span>${escapeHtml(date)}</span>
+      <span class="history-badge">${escapeHtml(languageLabel(rec.language))}</span>
+      <span class="history-badge">${escapeHtml(sourceLabel(rec.source))}</span>
+      <span class="history-badge">${escapeHtml(modelLabel(rec.model))}</span>
+      ${rec.duration ? `<span class="history-badge">${escapeHtml(formatDuration(rec.duration))}</span>` : ''}
+    </div>
+    <div class="history-segments">${renderSegmentList(rec)}</div>
+    <div class="history-actions">
+      <button class="hist-btn" data-action="play" title="${escapeHtml(t('play'))}" aria-label="${escapeHtml(t('play'))}">
+        ${icon(playing ? 'i-pause' : 'i-play')}
+      </button>
+      <button class="hist-btn" data-action="edit" title="${escapeHtml(t('editTranscript'))}" aria-label="${escapeHtml(t('editTranscript'))}">
+        ${icon('i-pen')}
+      </button>
+      <button class="hist-btn" data-action="srt" title="${escapeHtml(t('exportSrt'))}" aria-label="${escapeHtml(t('exportSrt'))}">
+        ${icon('i-cc')}
+      </button>
+      <button class="hist-btn" data-action="vtt" title="${escapeHtml(t('exportVtt'))}" aria-label="${escapeHtml(t('exportVtt'))}">
+        ${icon('i-video')}
+      </button>
+      <button class="hist-btn" data-action="txt" title="${escapeHtml(t('exportTxt'))}" aria-label="${escapeHtml(t('exportTxt'))}">
+        ${icon('i-file')}
+      </button>
+      <button class="hist-btn" data-action="json" title="${escapeHtml(t('exportJson'))}" aria-label="${escapeHtml(t('exportJson'))}">
+        ${icon('i-code')}
+      </button>
+      <button class="hist-btn" data-action="audio" title="${escapeHtml(t('exportAudio'))}" aria-label="${escapeHtml(t('exportAudio'))}">
+        ${icon('i-download')}
+      </button>
+      <button class="hist-btn" data-action="delete" title="${escapeHtml(t('delete'))}" aria-label="${escapeHtml(t('delete'))}">
+        ${icon('i-trash')}
+      </button>
+    </div>
+  </article>`;
+}
+
+function renderPagination() {
+  const pagination = $('historyPagination');
+  if (!pagination) return;
+  const totalPages = Math.max(1, Math.ceil(totalRecords / PAGE_SIZE));
+  if (totalPages <= 1) {
+    pagination.innerHTML = '';
+    pagination.style.display = 'none';
+    return;
+  }
+  pagination.style.display = 'flex';
+
+  const pages = [];
+  const push = (p) => pages.push(
+    `<button class="page-btn${p === currentPage ? ' active' : ''}" data-page="${p}"${p === currentPage ? ' aria-current="page"' : ''}>${p}</button>`
+  );
+
+  push('prev');
+  const window = 2;
+  let last = 0;
+  for (let p = 1; p <= totalPages; p++) {
+    if (p === 1 || p === totalPages || Math.abs(p - currentPage) <= window) {
+      if (last && p - last > 1) pages.push('<span class="page-gap">…</span>');
+      push(p);
+      last = p;
+    }
+  }
+  push('next');
+
+  pagination.innerHTML = pages
+    .map((p) =>
+      p === 'prev'
+        ? `<button class="page-btn" data-page="prev"${currentPage === 1 ? ' disabled' : ''} aria-label="Previous page">‹</button>`
+        : p === 'next'
+          ? `<button class="page-btn" data-page="next"${currentPage === totalPages ? ' disabled' : ''} aria-label="Next page">›</button>`
+          : p
+    )
+    .join('');
 }
 
 export async function refreshHistory() {
-  allRecords = await getAllRecordings();
-  allRecords.sort((a, b) => b.timestamp - a.timestamp);
-  filteredRecords = [...allRecords];
-  currentPage = 1;
-  renderHistory();
-}
-
-export async function filterHistory(query, language, source) {
-  filteredRecords = await searchRecordings({ query, language, source });
-  currentPage = 1;
-  renderHistory();
-}
-
-function renderHistory() {
-  const list = document.getElementById('historyList');
-  const empty = document.getElementById('historyEmpty');
-  const pagination = document.getElementById('historyPagination');
-
+  const list = $('historyList');
   if (!list) return;
 
-  if (filteredRecords.length === 0) {
+  const offset = (currentPage - 1) * PAGE_SIZE;
+  const { items, total } = await listRecordings({
+    query: filters.query,
+    language: filters.language,
+    source: filters.source,
+    limit: PAGE_SIZE,
+    offset,
+  });
+  totalRecords = total;
+
+  const empty = $('historyEmpty');
+  const countEl = $('historyCount');
+  if (countEl) countEl.textContent = t('recordCount', { count: total });
+
+  if (!items.length) {
     list.innerHTML = '';
     if (empty) {
-      empty.textContent = getString('noRecords');
+      empty.textContent = total === 0 && !filters.query ? t('noRecords') : t('noResults');
       empty.style.display = 'flex';
     }
-    if (pagination) pagination.style.display = 'none';
+    renderPagination();
     return;
   }
 
   if (empty) empty.style.display = 'none';
-
-  const totalPages = Math.ceil(filteredRecords.length / PAGE_SIZE);
-  const start = (currentPage - 1) * PAGE_SIZE;
-  const pageRecords = filteredRecords.slice(start, start + PAGE_SIZE);
-
-  list.innerHTML = pageRecords.map(rec => {
-    const date = formatDate(rec.timestamp);
-    const langLabel = rec.language === 'zh-CN' ? '中文' : rec.language === 'en-US' ? 'English' : '自动';
-    const sourceLabel = rec.source === 'mic' ? getString('sourceMic') : getString('sourceUpload');
-    const segs = rec.segments || [];
-    const modelLabel = (rec.model || 'whisper-base').replace('Xenova/', '');
-    const isPlaying = activeAudio.has(rec.id) && !activeAudio.get(rec.id).audio.paused;
-
-    let segsHtml = '';
-    if (segs.length > 0) {
-      segsHtml = segs.map(s =>
-        `<div class="history-seg" data-start="${s.start}" data-end="${s.end}">
-          <span class="history-seg-time">${formatTime(s.start)}–${formatTime(s.end)}</span>
-          <span class="history-seg-text">${escapeHtml(s.text)}</span>
-        </div>`
-      ).join('');
-    } else {
-      segsHtml = `<div class="history-seg"><span class="history-seg-text">${escapeHtml(rec.transcript) || '无文本'}</span></div>`;
-    }
-
-    return `
-    <div class="history-item" data-id="${rec.id}">
-      <div class="history-meta">
-        <span>${date}</span>
-        <span class="history-badge">${langLabel}</span>
-        <span class="history-badge">${sourceLabel}</span>
-        <span class="history-badge">${modelLabel}</span>
-      </div>
-      <div class="history-segments">${segsHtml}</div>
-      <div class="history-actions">
-        <button class="hist-btn" data-action="play" title="播放"><i class="fas fa-${isPlaying ? 'pause' : 'play'}"></i></button>
-        <button class="hist-btn" data-action="edit" title="编辑"><i class="fas fa-pen"></i></button>
-        <button class="hist-btn" data-action="srt" title="导出SRT"><i class="fas fa-closed-captioning"></i></button>
-        <button class="hist-btn" data-action="txt" title="导出TXT"><i class="fas fa-file-alt"></i></button>
-        <button class="hist-btn" data-action="json" title="导出JSON"><i class="fas fa-file-code"></i></button>
-        <button class="hist-btn" data-action="audio" title="导出音频"><i class="fas fa-download"></i></button>
-        <button class="hist-btn" data-action="delete" title="删除"><i class="fas fa-trash-alt"></i></button>
-      </div>
-    </div>`;
-  }).join('');
-
-  if (pagination && totalPages > 1) {
-    pagination.style.display = 'flex';
-    let pagesHtml = '';
-    for (let i = 1; i <= totalPages; i++) {
-      pagesHtml += `<button class="page-btn ${i === currentPage ? 'active' : ''}" data-page="${i}">${i}</button>`;
-    }
-    pagination.innerHTML = `<button class="page-btn" data-page="prev" ${currentPage === 1 ? 'disabled' : ''}>&laquo;</button>${pagesHtml}<button class="page-btn" data-page="next" ${currentPage === totalPages ? 'disabled' : ''}>&raquo;</button>`;
-  } else if (pagination) {
-    pagination.style.display = 'none';
-  }
-
-  bindHistoryEvents();
+  recordsById.clear();
+  items.forEach((rec) => recordsById.set(Number(rec.id), rec));
+  list.innerHTML = items.map(renderItem).join('');
+  renderPagination();
+  bindItemEvents();
 }
 
-function bindHistoryEvents() {
-  document.querySelectorAll('.page-btn').forEach(btn => {
+function bindItemEvents() {
+  document.querySelectorAll('.page-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const p = btn.dataset.page;
-      if (p === 'prev' && currentPage > 1) currentPage--;
-      else if (p === 'next') currentPage++;
-      else if (p !== 'prev' && p !== 'next') currentPage = parseInt(p);
-      renderHistory();
+      const value = btn.dataset.page;
+      const totalPages = Math.max(1, Math.ceil(totalRecords / PAGE_SIZE));
+      if (value === 'prev' && currentPage > 1) currentPage -= 1;
+      else if (value === 'next' && currentPage < totalPages) currentPage += 1;
+      else if (value !== 'prev' && value !== 'next') currentPage = parseInt(value, 10) || 1;
+      refreshHistory();
     });
   });
 
-  document.querySelectorAll('.history-item').forEach(item => {
+  document.querySelectorAll('.history-item').forEach((item) => {
     const id = Number(item.dataset.id);
 
     item.querySelector('[data-action="play"]')?.addEventListener('click', async (e) => {
       e.stopPropagation();
-      const rec = filteredRecords.find(r => r.id === id);
-      if (!rec?.audioBlob) return;
-
-      const existing = activeAudio.get(id);
-      if (existing) {
-        if (existing.audio.paused) {
-          existing.audio.play();
-          e.currentTarget.innerHTML = '<i class="fas fa-pause"></i>';
-        } else {
-          existing.audio.pause();
-          e.currentTarget.innerHTML = '<i class="fas fa-play"></i>';
-        }
-        return;
-      }
-
-      const url = URL.createObjectURL(rec.audioBlob);
-      const audio = new Audio(url);
-      activeAudio.set(id, { audio, url });
-      e.currentTarget.innerHTML = '<i class="fas fa-pause"></i>';
-
-      audio.play();
-      audio.addEventListener('ended', () => {
-        e.currentTarget.innerHTML = '<i class="fas fa-play"></i>';
-        URL.revokeObjectURL(url);
-        activeAudio.delete(id);
-      });
+      await togglePlay(id, e.currentTarget);
     });
-
     item.querySelector('[data-action="txt"]')?.addEventListener('click', (e) => {
       e.stopPropagation();
-      const rec = filteredRecords.find(r => r.id === id);
-      if (!rec) return;
-      exportAsTXT(rec);
+      exportRecord(id, 'txt');
     });
-
     item.querySelector('[data-action="srt"]')?.addEventListener('click', (e) => {
       e.stopPropagation();
-      const rec = filteredRecords.find(r => r.id === id);
-      if (!rec) return;
-      exportAsSRT(rec);
+      exportRecord(id, 'srt');
     });
-
+    item.querySelector('[data-action="vtt"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      exportRecord(id, 'vtt');
+    });
     item.querySelector('[data-action="json"]')?.addEventListener('click', (e) => {
       e.stopPropagation();
-      const rec = filteredRecords.find(r => r.id === id);
-      if (!rec) return;
-      exportAsJSON(rec);
+      exportRecord(id, 'json');
     });
-
-    item.querySelector('[data-action="audio"]')?.addEventListener('click', (e) => {
+    item.querySelector('[data-action="audio"]')?.addEventListener('click', async (e) => {
       e.stopPropagation();
-      const rec = filteredRecords.find(r => r.id === id);
-      if (rec?.audioBlob) {
-        const url = URL.createObjectURL(rec.audioBlob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `audio_${rec.timestamp}.webm`;
-        a.click();
-        URL.revokeObjectURL(url);
-      }
+      const blob = await getAudioBlob(id);
+      if (!blob) return;
+      downloadFile(`audio_${id}.webm`, blob, blob.type || 'audio/webm');
     });
-
     item.querySelector('[data-action="edit"]')?.addEventListener('click', (e) => {
       e.stopPropagation();
       toggleEditMode(id, item);
     });
-
     item.querySelector('[data-action="delete"]')?.addEventListener('click', async (e) => {
       e.stopPropagation();
-      if (confirm(getString('deleteSingleConfirm'))) {
-        await deleteRecording(id);
-        refreshHistory();
-      }
+      if (!window.confirm(t('deleteSingleConfirm'))) return;
+      stopAudio(id);
+      await deleteRecording(id);
+      await refreshHistory();
     });
   });
+}
+
+async function togglePlay(id, button) {
+  const existing = activeAudio.get(id);
+  if (existing) {
+    if (existing.audio.paused) {
+      await existing.audio.play().catch(() => {});
+      setPlayIcon(button, true);
+    } else {
+      existing.audio.pause();
+      setPlayIcon(button, false);
+    }
+    return;
+  }
+
+  const blob = await getAudioBlob(id);
+  if (!blob) return;
+
+  const url = URL.createObjectURL(blob);
+  const audio = new Audio(url);
+  activeAudio.set(id, { audio, url });
+  setPlayIcon(button, true);
+
+  audio.addEventListener('ended', () => {
+    stopAudio(id);
+    setPlayIcon(button, false);
+  });
+  audio.addEventListener('error', () => {
+    stopAudio(id);
+    setPlayIcon(button, false);
+  });
+
+  await audio.play().catch(() => {
+    stopAudio(id);
+    setPlayIcon(button, false);
+  });
+}
+
+function setPlayIcon(button, playing) {
+  button.innerHTML = icon(playing ? 'i-pause' : 'i-play');
+  button.title = playing ? t('pause') : t('play');
+  button.setAttribute('aria-label', playing ? t('pause') : t('play'));
+}
+
+function stopAudio(id) {
+  const entry = activeAudio.get(id);
+  if (!entry) return;
+  entry.audio.pause();
+  URL.revokeObjectURL(entry.url);
+  activeAudio.delete(id);
+}
+
+export function stopAllAudio() {
+  for (const id of Array.from(activeAudio.keys())) stopAudio(id);
 }
 
 function toggleEditMode(id, item) {
-  const segs = item.querySelectorAll('.history-seg-text');
   const isEditing = item.classList.contains('editing');
-  if (isEditing) {
-    item.classList.remove('editing');
-    const newTexts = [];
-    segs.forEach(s => {
-      s.contentEditable = 'false';
-      newTexts.push(s.textContent);
-    });
-    const fullText = newTexts.join(' ').trim();
-    updateRecording(id, { transcript: fullText, segments: (filteredRecords.find(r => r.id === id)?.segments || []).map((s, i) => ({ ...s, text: newTexts[i] || s.text })) });
-    refreshHistory();
-  } else {
+  const segEls = item.querySelectorAll('.history-seg-text');
+
+  if (!isEditing) {
     item.classList.add('editing');
-    segs.forEach(s => s.contentEditable = 'true');
-    const first = segs[0];
-    if (first) first.focus();
-  }
-}
-
-function exportAsTXT(rec) {
-  let content = '';
-  if (rec.segments && rec.segments.length) {
-    content = rec.segments.map(s => `[${formatTime(s.start)}-${formatTime(s.end)}] ${s.text}`).join('\n');
-  } else {
-    content = rec.transcript || '';
-  }
-  downloadFile(`transcript_${rec.timestamp}.txt`, '\uFEFF' + content, 'text/plain;charset=utf-8');
-}
-
-function exportAsSRT(rec) {
-  if (!rec.segments || !rec.segments.length) {
-    downloadFile(`transcript_${rec.timestamp}.srt`, `1\n00:00:00,000 --> 00:00:10,000\n${rec.transcript || ''}\n`, 'text/plain;charset=utf-8');
+    segEls.forEach((el) => {
+      el.setAttribute('contenteditable', 'true');
+      el.setAttribute('spellcheck', 'false');
+    });
+    if (segEls[0]) segEls[0].focus();
     return;
   }
-  const lines = rec.segments.map((s, i) => {
-    return `${i + 1}\n${toSrtTime(s.start)} --> ${toSrtTime(s.end)}\n${s.text}\n`;
-  });
-  downloadFile(`transcript_${rec.timestamp}.srt`, '\uFEFF' + lines.join('\n'), 'text/plain;charset=utf-8');
+
+  item.classList.remove('editing');
+  const texts = Array.from(segEls).map((el) => el.textContent.trim());
+  segEls.forEach((el) => el.removeAttribute('contenteditable'));
+
+  const record = recordsById.get(id);
+  const originalSegs = (record && record.segments) || [];
+  const merged = originalSegs.length
+    ? originalSegs.map((s, i) => ({ ...s, text: texts[i] ?? s.text }))
+    : texts.map((text) => ({ start: 0, end: 0, text }));
+  const fullText = texts.join(' ').trim();
+
+  updateRecording(id, { transcript: fullText, segments: merged })
+    .then(() => refreshHistory())
+    .catch((err) => console.error('更新转写失败:', err));
 }
 
-function exportAsJSON(rec) {
-  const data = {
-    timestamp: rec.timestamp,
-    language: rec.language,
-    source: rec.source,
-    model: rec.model,
-    transcript: rec.transcript,
-    segments: rec.segments || []
-  };
-  downloadFile(`transcript_${rec.timestamp}.json`, JSON.stringify(data, null, 2), 'application/json');
+function toVttTime(seconds) {
+  return formatVttTime(seconds);
 }
 
-function toSrtTime(seconds) {
-  const h = Math.floor(seconds / 3600);
-  const m = Math.floor((seconds % 3600) / 60);
-  const s = Math.floor(seconds % 60);
-  const ms = Math.round((seconds % 1) * 1000);
-  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
+function buildTxt(rec) {
+  if (rec.segments && rec.segments.length) {
+    return rec.segments.map((s) => `[${formatDuration(s.start)}-${formatDuration(s.end)}] ${s.text}`).join('\n');
+  }
+  return rec.transcript || '';
 }
 
-function downloadFile(name, content, type) {
-  const blob = new Blob([content], { type });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = name;
-  a.click();
-  URL.revokeObjectURL(a.href);
+function buildSrt(rec) {
+  if (!rec.segments || !rec.segments.length) {
+    return `1\n00:00:00,000 --> 00:00:10,000\n${rec.transcript || ''}\n`;
+  }
+  return rec.segments
+    .map((s, i) => `${i + 1}\n${formatSrtTime(s.start)} --> ${formatSrtTime(s.end)}\n${s.text}\n`)
+    .join('\n');
 }
 
-export async function exportAll(format = 'txt') {
-  const records = filteredRecords.length > 0 ? filteredRecords : allRecords;
-  if (!records.length) return;
+function buildVtt(rec) {
+  const body = rec.segments && rec.segments.length
+    ? rec.segments.map((s, i) => `${i + 1}\n${toVttTime(s.start)} --> ${toVttTime(s.end)}\n${s.text}\n`).join('\n')
+    : `1\n00:00:00.000 --> 00:00:10.000\n${rec.transcript || ''}\n`;
+  return `WEBVTT\n\n${body}`;
+}
+
+async function exportRecord(id, format) {
+  const rec = recordsById.get(id) || (await getRecordById(id));
+  if (!rec) return;
 
   if (format === 'json') {
-    const data = records.map(r => ({
+    downloadFile(
+      `transcript_${rec.timestamp}.json`,
+      JSON.stringify(
+        {
+          timestamp: rec.timestamp,
+          language: rec.language,
+          source: rec.source,
+          model: rec.model,
+          duration: rec.duration,
+          transcript: rec.transcript,
+          segments: rec.segments || [],
+        },
+        null,
+        2
+      ),
+      'application/json'
+    );
+    return;
+  }
+
+  const content = format === 'txt' ? buildTxt(rec) : format === 'srt' ? buildSrt(rec) : buildVtt(rec);
+  const mime = format === 'vtt' ? 'text/vtt;charset=utf-8' : 'text/plain;charset=utf-8';
+  downloadFile(`transcript_${rec.timestamp}.${format}`, `\uFEFF${content}`, mime);
+}
+
+async function getRecordById(id) {
+  const { getRecording } = await import('./storage.js');
+  return getRecording(id);
+}
+
+/** Exports every record matching the current filters. */
+export async function exportAll(format = 'txt') {
+  const { items } = await listRecordings({
+    query: filters.query,
+    language: filters.language,
+    source: filters.source,
+    limit: Number.MAX_SAFE_INTEGER,
+    offset: 0,
+  });
+  if (!items.length) return;
+
+  const sorted = [...items].sort((a, b) => a.timestamp - b.timestamp);
+
+  if (format === 'json') {
+    const data = sorted.map((r) => ({
       timestamp: r.timestamp,
       language: r.language,
       source: r.source,
       model: r.model,
+      duration: r.duration,
       transcript: r.transcript,
-      segments: r.segments || []
+      segments: r.segments || [],
     }));
     downloadFile(`all_transcripts_${Date.now()}.json`, JSON.stringify(data, null, 2), 'application/json');
-  } else if (format === 'srt') {
-    let idx = 1;
+    return;
+  }
+
+  if (format === 'srt' || format === 'vtt') {
     const lines = [];
-    records.forEach(r => {
-      (r.segments || []).forEach(s => {
-        lines.push(`${idx}\n${toSrtTime(s.start)} --> ${toSrtTime(s.end)}\n${s.text}\n`);
-        idx++;
+    let index = 1;
+    sorted.forEach((r) => {
+      (r.segments || []).forEach((s) => {
+        const fmt = format === 'vtt' ? toVttTime : formatSrtTime;
+        lines.push(`${index}\n${fmt(s.start)} --> ${fmt(s.end)}\n${s.text}\n`);
+        index += 1;
       });
     });
-    downloadFile(`all_transcripts_${Date.now()}.srt`, '\uFEFF' + lines.join('\n'), 'text/plain;charset=utf-8');
-  } else {
-    let content = '';
-    records.sort((a, b) => a.timestamp - b.timestamp).forEach(r => {
-      const date = formatDate(r.timestamp);
-      content += `--- ${date} (${r.language}) [${r.source}] ---\n`;
-      if (r.segments && r.segments.length) {
-        r.segments.forEach(s => content += `[${formatTime(s.start)}-${formatTime(s.end)}] ${s.text}\n`);
-      } else {
-        content += (r.transcript || '') + '\n';
-      }
-      content += '\n';
-    });
-    downloadFile(`all_transcripts_${Date.now()}.txt`, '\uFEFF' + content, 'text/plain;charset=utf-8');
+    const header = format === 'vtt' ? 'WEBVTT\n\n' : '';
+    downloadFile(
+      `all_transcripts_${Date.now()}.${format}`,
+      `\uFEFF${header}${lines.join('\n')}`,
+      format === 'vtt' ? 'text/vtt;charset=utf-8' : 'text/plain;charset=utf-8'
+    );
+    return;
   }
+
+  let content = '';
+  sorted.forEach((r) => {
+    content += `--- ${formatDateTime(r.timestamp, locale())} (${r.language}) [${r.source}] ---\n`;
+    content += `${buildTxt(r)}\n\n`;
+  });
+  downloadFile(`all_transcripts_${Date.now()}.txt`, `\uFEFF${content}`, 'text/plain;charset=utf-8');
 }
+
+export async function deleteAll() {
+  await deleteAllRecordings();
+  currentPage = 1;
+  await refreshHistory();
+}
+
+/** Wires the search box and toolbar. */
+export function initHistory() {
+  searchInputEl = $('searchInput');
+  if (searchInputEl) {
+    const run = debounce(() => {
+      filters.query = searchInputEl.value.trim();
+      currentPage = 1;
+      refreshHistory();
+    }, 220);
+    searchInputEl.addEventListener('input', run);
+  }
+
+  const exportBtn = $('exportAllBtn');
+  if (exportBtn) {
+    exportBtn.addEventListener('click', () => exportAll('txt'));
+  }
+
+  const deleteAllBtn = $('deleteAllBtn');
+  if (deleteAllBtn) {
+    deleteAllBtn.addEventListener('click', async () => {
+      if (!window.confirm(t('deleteAllConfirm'))) return;
+      stopAllAudio();
+      await deleteAll();
+    });
+  }
+
+  refreshHistory();
+}
+
+export { renderSegmentList };

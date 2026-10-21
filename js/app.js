@@ -1,112 +1,919 @@
+/**
+ * Application orchestrator: wires the UI to the recorder, the transcription
+ * engines and the history store.
+ */
+import {
+  MODELS,
+  PROVIDERS,
+  DEFAULT_LOCAL_MODEL,
+  DEFAULT_PROVIDER,
+  STORAGE_KEYS,
+  AUDIO,
+  getProvider,
+  getModel,
+} from './config.js';
+import { t, setLang, onLangChange, applyTranslations, getContentLang } from './i18n.js';
+import { escapeHtml, computeRms, formatDuration, formatBytes, icon } from './util.js';
 import { Recorder } from './recorder.js';
-import { decodeAudioFile, decodeAudioFileShared, getSharedAudioContext, splitAudioChunks, validateAudioFile } from './uploader.js';
-import { initWorker, loadModel, transcribe, isReady, getCurrentModel, isDownloadableModel, getDownloadSize, checkModelCache, clearModelCache, abortTranscription } from './transcription.js';
-import { getProviderConfig } from './cloud.js';
-import { addRecording, getAllRecordings } from './storage.js';
-import { initHistory, refreshHistory, filterHistory, exportAll } from './history.js';
-import { getString, getLang, setLang, getTheme, setTheme, toggleTheme, initTheme, showToast, formatTime, escapeHtml, onLangChange, MODELS, showConfirmDialog, showDownloadDialog, hideDownloadDialog, updateDownloadProgress } from './ui.js';
+import { decodeAudioFile, splitAudioChunks, validateAudioFile, ACCEPTED_EXTENSIONS } from './uploader.js';
+import {
+  loadModel,
+  transcribe,
+  isReady,
+  abortTranscription,
+  on,
+  checkModelCache,
+  clearModelCache,
+} from './transcription.js';
+import { addRecording, initStorage, getStorageEstimate, clearAllData } from './storage.js';
+import { initHistory, refreshHistory, exportAll, stopAllAudio } from './history.js';
+import {
+  initTheme,
+  cycleTheme,
+  onThemeChange,
+  showToast,
+  showErrorToast,
+  showDialog,
+  showDownloadProgress,
+  hideDownloadProgress,
+} from './ui.js';
+import {
+  registerServiceWorker,
+  watchInstallPrompt,
+  onPwaEvent,
+  canInstall,
+  promptInstall,
+  applyUpdate,
+  handleLaunchParams,
+  consumeSharedFile,
+  watchLaunchQueue,
+  isStandalone,
+} from './pwa.js';
+
+const $ = (id) => document.getElementById(id);
 
 const recorder = new Recorder();
-let isRecording = false;
-let currentLanguage = localStorage.getItem('vtw-lang') || 'auto';
-let currentModelId = localStorage.getItem('vtw-model') || 'Xenova/whisper-tiny';
-let currentSegments = [];
-let chunkTimer = null;
-let downloadTotalLoaded = 0;
-let downloadTotalSize = 0;
-let isTranscribing = false;
-let recordingStartTime = 0;
-let lastChunkEndTime = 0;
-let totalDecodedSamples = 0;
-let lastRenderedCount = 0;
-let currentMode = localStorage.getItem('vtw-mode') || 'local';
-let currentProvider = localStorage.getItem('vtw-provider') || 'mimo';
 
-const CLOUD_STORAGE = {
-  mimo: { keyKey: 'vtw-mimo-key', baseKey: 'vtw-base-mimo', modelKey: 'vtw-model-mimo' },
-  siliconflow: { keyKey: 'vtw-siliconflow-key', baseKey: 'vtw-base-siliconflow', modelKey: 'vtw-model-siliconflow' },
-  custom: { keyKey: 'vtw-custom-key', baseKey: 'vtw-base-custom', modelKey: 'vtw-model-custom' }
+const state = {
+  mode: localStorage.getItem(STORAGE_KEYS.mode) === 'cloud' ? 'cloud' : 'local',
+  provider: localStorage.getItem(STORAGE_KEYS.provider) || DEFAULT_PROVIDER,
+  localModel: localStorage.getItem(STORAGE_KEYS.model) || DEFAULT_LOCAL_MODEL,
+  contentLang: getContentLang(),
+  recording: false,
+  paused: false,
+  segments: [],
+  renderedSegments: 0,
+  /** Seconds of audio already accounted for in the timeline. */
+  timeline: 0,
+  /** Pending (not yet transcribed) microphone samples. */
+  pending: [],
+  pendingSamples: 0,
+  transcribing: false,
+  timerHandle: null,
+  flushHandle: null,
+  saving: false,
 };
 
-const CLOUD_MODEL_TO_PROVIDER = {
-  'mimo-v2.5-asr': 'mimo',
-  'FunAudioLLM/SenseVoiceSmall': 'siliconflow',
-  'custom': 'custom'
-};
+/* ------------------------------------------------------------------ */
+/* Cloud configuration                                                 */
+/* ------------------------------------------------------------------ */
 
-function getCloudKey(providerId) {
-  const cfg = CLOUD_STORAGE[providerId];
-  return cfg ? (localStorage.getItem(cfg.keyKey) || '') : '';
+function cloudKey(providerId) {
+  return localStorage.getItem(STORAGE_KEYS.apiKey(providerId)) || '';
 }
 
 function setCloudKey(providerId, value) {
-  const cfg = CLOUD_STORAGE[providerId];
-  if (cfg) localStorage.setItem(cfg.keyKey, value);
+  if (value) localStorage.setItem(STORAGE_KEYS.apiKey(providerId), value);
+  else localStorage.removeItem(STORAGE_KEYS.apiKey(providerId));
 }
 
-function getCloudBase(providerId) {
-  const cfg = CLOUD_STORAGE[providerId];
-  const saved = cfg ? localStorage.getItem(cfg.baseKey) : '';
-  return saved || (getProviderConfig(providerId).apiBase || '');
+function cloudBase(providerId) {
+  return localStorage.getItem(STORAGE_KEYS.apiBase(providerId)) || getProvider(providerId).apiBase;
 }
 
 function setCloudBase(providerId, value) {
-  const cfg = CLOUD_STORAGE[providerId];
-  if (!cfg) return;
-  if (value) localStorage.setItem(cfg.baseKey, value);
-  else localStorage.removeItem(cfg.baseKey);
+  if (value) localStorage.setItem(STORAGE_KEYS.apiBase(providerId), value);
+  else localStorage.removeItem(STORAGE_KEYS.apiBase(providerId));
 }
 
-function getCloudModel(providerId) {
-  const cfg = CLOUD_STORAGE[providerId];
-  const saved = cfg ? localStorage.getItem(cfg.modelKey) : '';
-  return saved || (getProviderConfig(providerId).defaultModel || '');
+function cloudModel(providerId) {
+  return localStorage.getItem(STORAGE_KEYS.apiModel(providerId)) || getProvider(providerId).defaultModel;
 }
 
 function setCloudModel(providerId, value) {
-  const cfg = CLOUD_STORAGE[providerId];
-  if (!cfg) return;
-  if (value) localStorage.setItem(cfg.modelKey, value);
-  else localStorage.removeItem(cfg.modelKey);
+  if (value) localStorage.setItem(STORAGE_KEYS.apiModel(providerId), value);
+  else localStorage.removeItem(STORAGE_KEYS.apiModel(providerId));
 }
 
-function getCloudApiType(providerId) {
-  if (providerId === 'custom') {
-    return localStorage.getItem('vtw-type-custom') || 'transcriptions';
-  }
-  return getProviderConfig(providerId).apiType || 'chat';
+function cloudApiType(providerId) {
+  return (
+    localStorage.getItem(STORAGE_KEYS.apiType(providerId)) || getProvider(providerId).apiType
+  );
 }
 
-function getEffectiveModel() {
-  if (currentMode === 'cloud') return getCloudModel(currentProvider);
-  return currentModelId;
+function isCloudConfigured() {
+  return !!(cloudKey(state.provider) && cloudBase(state.provider) && cloudModel(state.provider));
 }
 
-function getCloudTranscribeOpts() {
+function cloudOptions() {
   return {
     cloudMode: true,
-    apiKey: getCloudKey(currentProvider),
-    apiBase: getCloudBase(currentProvider),
-    model: getCloudModel(currentProvider),
-    apiType: getCloudApiType(currentProvider)
+    apiKey: cloudKey(state.provider),
+    apiBase: cloudBase(state.provider),
+    model: cloudModel(state.provider),
+    apiType: cloudApiType(state.provider),
   };
 }
 
-function $(id) { return document.getElementById(id); }
-
-function computeRMS(audioData) {
-  let sum = 0;
-  for (let i = 0; i < audioData.length; i++) {
-    sum += audioData[i] * audioData[i];
-  }
-  return Math.sqrt(sum / audioData.length);
+function effectiveModelName() {
+  return state.mode === 'cloud' ? cloudModel(state.provider) : state.localModel;
 }
+
+/* ------------------------------------------------------------------ */
+/* Status helpers                                                      */
+/* ------------------------------------------------------------------ */
+
+function setModelStatus(kind, detail) {
+  const el = $('modelStatus');
+  if (!el) return;
+
+  if (state.mode === 'cloud') {
+    const provider = getProvider(state.provider);
+    const ready = isCloudConfigured();
+    el.textContent = ready
+      ? `☁️ ${provider.name} · ✅ ${t('cloudReady')}`
+      : `☁️ ${provider.name} · ❌ ${t('cloudNeedConfig')}`;
+    el.className = 'model-status ' + (ready ? 'model-ready' : 'model-warning');
+    return;
+  }
+
+  const model = getModel(state.localModel);
+  const note = model.local ? '' : ` (${t('modelRemote')} ${model.size})`;
+
+  if (kind === 'loading') {
+    const pct = typeof detail === 'number' ? ` ${detail}%` : '';
+    el.textContent = `⏳ ${t('modelLoading')}${pct}...${note}`;
+    el.className = 'model-status model-loading';
+  } else if (kind === 'ready') {
+    el.textContent = `✅ ${t('modelReady')}${note}`;
+    el.className = 'model-status model-ready';
+  } else if (kind === 'error') {
+    el.textContent = `❌ ${t('modelLoadFailed')}${detail ? `: ${detail}` : ''}`;
+    el.className = 'model-status model-error';
+  } else {
+    el.textContent = `⚡ ${t('statusLoading')}...${note}`;
+    el.className = 'model-status model-loading';
+  }
+}
+
+function setStatusBadge(stateName) {
+  const badge = $('statusBadge');
+  if (!badge) return;
+  const timerHtml = state.recording ? ` <span class="rec-timer" id="recTimer">${formatDuration(recorder.getElapsed())}</span>` : '';
+  const icons = {
+    idle: icon('i-dot'),
+    recording: icon('i-dot', 'recording'),
+    paused: icon('i-dot'),
+    transcribing: icon('i-dot', 'recording'),
+  };
+  const labels = {
+    idle: t('statusIdle'),
+    recording: t('statusRecording'),
+    paused: t('statusPaused'),
+    transcribing: t('statusTranscribing'),
+  };
+  badge.innerHTML = `${icons[stateName] || icons.idle} ${labels[stateName] || labels.idle}${timerHtml}`;
+  badge.className = `status-badge ${stateName === 'idle' ? '' : stateName}`.trim();
+}
+
+function updateControlState() {
+  const startBtn = $('startBtn');
+  const stopBtn = $('stopBtn');
+  const pauseBtn = $('pauseBtn');
+  const meter = $('audioMeter');
+
+  if (startBtn) startBtn.disabled = state.recording;
+  if (stopBtn) stopBtn.disabled = !state.recording;
+  if (pauseBtn) pauseBtn.disabled = !state.recording;
+  if (pauseBtn) {
+    pauseBtn.innerHTML = state.paused ? icon('i-play') : icon('i-pause');
+    pauseBtn.setAttribute('aria-label', state.paused ? t('btnResume') : t('btnPause'));
+  }
+  if (meter) meter.style.opacity = state.recording ? '1' : '0';
+  if (state.recording) startTimer();
+  else stopTimer();
+}
+
+function updateOnlineStatus() {
+  const el = $('onlineStatus');
+  if (!el) return;
+  const online = navigator.onLine;
+  el.textContent = online ? t('online') : t('offline');
+  el.className = `online-indicator${online ? '' : ' offline'}`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Live transcript rendering                                           */
+/* ------------------------------------------------------------------ */
+
+function renderSegments() {
+  const list = $('segmentList');
+  if (!list) return;
+
+  if (!state.segments.length) {
+    list.innerHTML = `<div class="live-placeholder">${escapeHtml(t('livePlaceholder'))}</div>`;
+    state.renderedSegments = 0;
+    return;
+  }
+
+  const placeholder = list.querySelector('.live-placeholder');
+  if (placeholder) placeholder.remove();
+
+  const fresh = state.segments.slice(state.renderedSegments);
+  if (!fresh.length) return;
+
+  const frag = document.createDocumentFragment();
+  fresh.forEach((seg) => {
+    const div = document.createElement('div');
+    div.className = 'segment-item';
+    div.innerHTML = `<span class="segment-time">${formatDuration(seg.start)}–${formatDuration(seg.end)}</span><span class="segment-text">${escapeHtml(seg.text)}</span>`;
+    frag.appendChild(div);
+  });
+  list.appendChild(frag);
+  state.renderedSegments = state.segments.length;
+  list.scrollTop = list.scrollHeight;
+}
+
+function updateAudioMeter(data) {
+  const meter = $('audioMeter');
+  if (!meter) return;
+  const bars = meter.querySelectorAll('.audio-bar');
+  if (!bars.length) return;
+  const step = Math.max(1, Math.floor(data.length / bars.length));
+  bars.forEach((bar, i) => {
+    const value = data[i * step] || 0;
+    bar.style.height = `${Math.max(3, (value / 255) * 24)}px`;
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Recording                                                           */
+/* ------------------------------------------------------------------ */
+
+function pendingBuffer() {
+  if (!state.pending.length) return new Float32Array(0);
+  const out = new Float32Array(state.pendingSamples);
+  let offset = 0;
+  state.pending.forEach((chunk) => {
+    out.set(chunk, offset);
+    offset += chunk.length;
+  });
+  return out;
+}
+
+function takePending(maxSamples) {
+  if (!state.pending.length) return new Float32Array(0);
+  const take = Math.min(maxSamples, state.pendingSamples);
+  const out = new Float32Array(take);
+  let filled = 0;
+
+  while (filled < take && state.pending.length) {
+    const chunk = state.pending[0];
+    const need = take - filled;
+    if (chunk.length <= need) {
+      out.set(chunk, filled);
+      filled += chunk.length;
+      state.pending.shift();
+    } else {
+      out.set(chunk.subarray(0, need), filled);
+      state.pending[0] = chunk.subarray(need);
+      filled += need;
+    }
+  }
+
+  state.pendingSamples -= take;
+  return out;
+}
+
+function pushPending(chunk) {
+  state.pending.push(chunk);
+  state.pendingSamples += chunk.length;
+}
+
+/**
+ * Transcribes one window of pending audio and appends the result to the
+ * transcript. Serialised through a promise chain so windows stay ordered.
+ */
+let transcribeChain = Promise.resolve();
+
+function scheduleWindow(final = false) {
+  const windowSamples = Math.round(AUDIO.liveChunkSec * AUDIO.sampleRate);
+  if (!final && state.pendingSamples < windowSamples) return transcribeChain;
+  if (!state.pendingSamples) return transcribeChain;
+
+  transcribeChain = transcribeChain
+    .then(async () => {
+      if (state.transcribing) return;
+      const buffer = takePending(windowSamples);
+      if (!buffer.length) return;
+
+      const duration = buffer.length / AUDIO.sampleRate;
+      const offset = state.timeline;
+
+      if (computeRms(buffer) < AUDIO.silenceRms) {
+        state.timeline = offset + duration;
+        return;
+      }
+
+      state.transcribing = true;
+      setStatusBadge('transcribing');
+      try {
+        const result = await transcribe(buffer, state.contentLang, {
+          ...(state.mode === 'cloud' ? cloudOptions() : { timeout: 60000 }),
+        });
+
+        if (result.chunks && result.chunks.length) {
+          result.chunks.forEach((c) => {
+            const text = (c.text || '').trim();
+            if (!text) return;
+            const start = offset + (c.start || 0);
+            const end = offset + (c.end || c.start || duration);
+            if (end <= start) return;
+            state.segments.push({ start, end, text });
+          });
+        } else if (result.text && result.text.trim()) {
+          state.segments.push({ start: offset, end: offset + duration, text: result.text.trim() });
+        }
+        renderSegments();
+      } catch (err) {
+        console.warn('实时转写失败:', err);
+        if (err.code !== 'aborted') {
+          showErrorToast(t('transcribeFailed', { message: describeError(err) }));
+        }
+      } finally {
+        state.transcribing = false;
+        state.timeline = offset + duration;
+        if (state.recording) setStatusBadge(state.paused ? 'paused' : 'recording');
+      }
+    })
+    .catch((err) => console.error(err));
+
+  return transcribeChain;
+}
+
+async function startRecording() {
+  if (state.recording) return;
+
+  if (state.mode === 'local' && !isReady()) {
+    showToast(t('modelLoading'));
+    return;
+  }
+  if (state.mode === 'cloud' && !isCloudConfigured()) {
+    showToast(t('cloudConfigRequired'));
+    return;
+  }
+  if (!recorder.supported) {
+    showErrorToast(t('micUnsupported'));
+    return;
+  }
+
+  state.segments = [];
+  state.renderedSegments = 0;
+  state.timeline = 0;
+  state.pending = [];
+  state.pendingSamples = 0;
+  state.transcribing = false;
+  transcribeChain = Promise.resolve();
+  renderSegments();
+
+  recorder.onAudio = (chunk) => {
+    pushPending(chunk);
+  };
+  recorder.onAnalyser = (data) => updateAudioMeter(data);
+  recorder.onStop = (blob) => {
+    saveSession(blob);
+  };
+
+  try {
+    await recorder.start();
+    state.recording = true;
+    state.paused = false;
+    updateControlState();
+    setStatusBadge('recording');
+
+    state.timerHandle = setInterval(() => {
+      if (state.paused) return;
+      scheduleWindow(false);
+    }, 1000);
+  } catch (err) {
+    console.error(err);
+    const message =
+      err.message === 'permission-denied'
+        ? t('micDenied', { message: 'permission denied' })
+        : err.message === 'audio-worklet-failed'
+          ? t('genericError', { message: 'AudioWorklet unavailable' })
+          : t('genericError', { message: err.message });
+    showErrorToast(message);
+    updateControlState();
+    setStatusBadge('idle');
+  }
+}
+
+async function stopRecording() {
+  if (!state.recording) return;
+
+  if (state.timerHandle) {
+    clearInterval(state.timerHandle);
+    state.timerHandle = null;
+  }
+
+  // Flush everything still buffered before tearing the recorder down.
+  state.recording = false;
+  let guard = 0;
+  while (state.pendingSamples > 0 && guard++ < 120) {
+    await scheduleWindow(true);
+    await transcribeChain;
+  }
+
+  abortTranscription();
+  recorder.stop();
+  updateControlState();
+  setStatusBadge('idle');
+}
+
+function pauseRecording() {
+  if (!state.recording) return;
+  if (state.paused) {
+    recorder.resume();
+    state.paused = false;
+  } else {
+    recorder.pause();
+    state.paused = true;
+  }
+  updateControlState();
+  setStatusBadge(state.paused ? 'paused' : 'recording');
+}
+
+async function saveSession(blob) {
+  if (state.saving) return;
+  state.saving = true;
+  try {
+    const text = state.segments.map((s) => s.text).join(' ').trim();
+    const duration = recorder.getCapturedDuration();
+    await addRecording({
+      audioBlob: blob,
+      transcript: text || t('noSpeech'),
+      language: state.contentLang,
+      source: 'mic',
+      segments: state.segments,
+      model: effectiveModelName(),
+      duration,
+    });
+    showToast(t('liveSaved'));
+    refreshHistory();
+    updateStorageUsage();
+  } catch (err) {
+    console.error('保存失败:', err);
+    showErrorToast(t('liveSaveFailed', { message: err.message }));
+  } finally {
+    state.saving = false;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Timer                                                               */
+/* ------------------------------------------------------------------ */
+
+function startTimer() {
+  stopTimer();
+  state.flushHandle = setInterval(() => {
+    const el = $('recTimer');
+    if (el) el.textContent = formatDuration(recorder.getElapsed());
+  }, 500);
+}
+
+function stopTimer() {
+  if (state.flushHandle) {
+    clearInterval(state.flushHandle);
+    state.flushHandle = null;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* File upload                                                         */
+/* ------------------------------------------------------------------ */
+
+async function handleFileUpload(file) {
+  const validation = validateAudioFile(file);
+  if (!validation.valid) {
+    if (validation.error === 'too-large') {
+      showErrorToast(t('uploadTooLarge', { size: formatBytes(AUDIO.maxUploadBytes) }));
+    } else {
+      showErrorToast(t('uploadUnsupported'));
+    }
+    return;
+  }
+
+  if (state.mode === 'local' && !isReady()) {
+    showToast(t('modelLoading'));
+    return;
+  }
+  if (state.mode === 'cloud' && !isCloudConfigured()) {
+    showToast(t('cloudConfigRequired'));
+    return;
+  }
+
+  const statusEl = $('modelStatus');
+  const progress = $('uploadProgress');
+  const fill = $('uploadProgressFill');
+  const setProgress = (pct) => {
+    if (fill) fill.style.width = `${pct}%`;
+  };
+
+  try {
+    if (statusEl) statusEl.textContent = `📁 ${file.name}`;
+    if (progress) progress.classList.add('visible');
+    setProgress(5);
+
+    const { audioData, duration } = await decodeAudioFile(file);
+    setProgress(25);
+
+    const chunks = splitAudioChunks(audioData, AUDIO.fileChunkSec);
+    const allSegments = [];
+    let fullText = '';
+
+    for (let i = 0; i < chunks.length; i++) {
+      if (statusEl) statusEl.textContent = t('uploadProgress', { current: i + 1, total: chunks.length });
+      setProgress(25 + ((i / chunks.length) * 70));
+
+      const result = await transcribe(chunks[i].data, state.contentLang, {
+        ...(state.mode === 'cloud' ? cloudOptions() : { timeout: 600000 }),
+      });
+
+      if (result.chunks && result.chunks.length) {
+        result.chunks.forEach((c) => {
+          const text = (c.text || '').trim();
+          if (!text) return;
+          allSegments.push({
+            start: chunks[i].start + (c.start || 0),
+            end: chunks[i].start + (c.end || c.start || chunks[i].duration),
+            text,
+          });
+        });
+      } else if (result.text && result.text.trim()) {
+        allSegments.push({
+          start: chunks[i].start,
+          end: chunks[i].start + chunks[i].duration,
+          text: result.text.trim(),
+        });
+      }
+      fullText += `${result.text || ''} `;
+    }
+
+    const blob = new Blob([await file.arrayBuffer()], { type: file.type || 'application/octet-stream' });
+    await addRecording({
+      audioBlob: blob,
+      transcript: fullText.trim() || t('noSpeech'),
+      language: state.contentLang,
+      source: 'upload',
+      segments: allSegments,
+      model: effectiveModelName(),
+      duration,
+    });
+
+    state.segments = allSegments;
+    state.renderedSegments = 0;
+    renderSegments();
+
+    setProgress(100);
+    if (statusEl) statusEl.textContent = `✅ ${t('uploadDone')}`;
+    showToast(t('uploadDone'));
+    refreshHistory();
+  } catch (err) {
+    console.error('识别失败:', err);
+    if (statusEl) statusEl.textContent = `❌ ${t('uploadFailed', { message: describeError(err) })}`;
+    showErrorToast(t('uploadFailed', { message: describeError(err) }));
+    setProgress(0);
+  } finally {
+    setTimeout(() => {
+      if (progress) progress.classList.remove('visible');
+    }, 1500);
+  }
+}
+
+/**
+ * Maps an engine error onto a user-facing message.
+ */
+function describeError(err) {
+  switch (err && err.code) {
+    case 'unauthorized':
+      return t('cloudUnauthorized');
+    case 'rate-limited':
+      return t('cloudRateLimited');
+    case 'timeout':
+      return t('transcribeTimeout');
+    case 'audio-too-large':
+      return t('cloudAudioTooLarge', { size: formatBytes(AUDIO.maxCloudBytes) });
+    case 'network':
+      return t('cloudNetworkError');
+    case 'missing-api-key':
+      return t('apiKeyRequired');
+    case 'missing-api-base':
+      return t('apiBaseRequired');
+    case 'missing-api-model':
+      return t('apiModelRequired');
+    case 'model-not-ready':
+      return t('modelLoading');
+    default:
+      return (err && err.message) || t('genericError', { message: 'unknown' });
+  }
+}
+
+/**
+ * Transcribes a file that arrived from outside the app (share target, file
+ * handler or launch queue).
+ */
+async function handleSharedFile(blob) {
+  if (!blob) return;
+  const name = blob.name || 'shared-audio';
+  const file = new File([blob], name, { type: blob.type || 'audio/webm' });
+  await handleFileUpload(file);
+}
+
+/* ------------------------------------------------------------------ */
+/* UI construction                                                     */
+/* ------------------------------------------------------------------ */
+
+function renderModelOptions() {
+  const container = $('modelSelector');
+  if (!container) return;
+  container.innerHTML = MODELS.map(
+    (m) => `<button class="model-option" type="button" data-model="${escapeHtml(m.id)}">
+      ${escapeHtml(m.label)}${m.local ? '' : ' <span aria-hidden="true">☁️</span>'}
+    </button>`
+  ).join('');
+}
+
+function renderProviderOptions() {
+  const select = $('providerSelect');
+  if (!select) return;
+  select.innerHTML = PROVIDERS.map(
+    (p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`
+  ).join('');
+}
+
+function updateModeUI() {
+  document.querySelectorAll('.mode-option').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.mode === state.mode);
+  });
+  const section = $('apiKeySection');
+  if (section) section.classList.toggle('hidden', state.mode !== 'cloud');
+  const localSection = $('localModelSection');
+  if (localSection) localSection.classList.toggle('hidden', state.mode !== 'local');
+  updateCloudConfigUI();
+  setModelStatus();
+}
+
+function updateCloudConfigUI() {
+  const select = $('providerSelect');
+  if (select) select.value = state.provider;
+  const key = $('apiKeyInput');
+  if (key) key.value = cloudKey(state.provider);
+  const base = $('apiBaseInput');
+  if (base) base.value = cloudBase(state.provider);
+  const model = $('apiModelInput');
+  if (model) model.value = cloudModel(state.provider);
+  const typeSelect = $('apiTypeSelect');
+  if (typeSelect) typeSelect.value = cloudApiType(state.provider);
+  const typeRow = $('apiTypeRow');
+  if (typeRow) typeRow.classList.toggle('hidden', state.provider !== 'custom');
+}
+
+function updateLocalModelUI() {
+  document.querySelectorAll('.model-option').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.model === state.localModel);
+  });
+}
+
+async function updateStorageUsage() {
+  const el = $('storageUsage');
+  if (!el) return;
+  const estimate = await getStorageEstimate();
+  if (!estimate || !estimate.quota) {
+    el.textContent = t('storageUnavailable');
+    return;
+  }
+  el.textContent = t('storageUsage', {
+    used: formatBytes(estimate.usage),
+    quota: formatBytes(estimate.quota),
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Model switching                                                     */
+/* ------------------------------------------------------------------ */
+
+async function selectLocalModel(modelId) {
+  if (modelId === state.localModel) return;
+
+  const model = getModel(modelId);
+  if (model.downloadable) {
+    const proceed = await showDialog({
+      title: t('modelDownloadTitle'),
+      body: t('modelDownloadConfirm', { size: model.size }),
+      confirmLabel: t('modelDownloadTitle'),
+      cancelLabel: t('statusIdle'),
+    });
+    if (!proceed) return;
+    showDownloadProgress(0, 0, 0);
+  }
+
+  state.localModel = modelId;
+  localStorage.setItem(STORAGE_KEYS.model, modelId);
+  state.mode = 'local';
+  localStorage.setItem(STORAGE_KEYS.mode, 'local');
+  updateLocalModelUI();
+  updateModeUI();
+  setModelStatus('loading');
+  loadModel(modelId);
+}
+
+function selectProvider(providerId) {
+  state.provider = providerId;
+  localStorage.setItem(STORAGE_KEYS.provider, providerId);
+  updateCloudConfigUI();
+  setModelStatus();
+}
+
+/* ------------------------------------------------------------------ */
+/* Events                                                              */
+/* ------------------------------------------------------------------ */
+
+function bindEvents() {
+  $('startBtn')?.addEventListener('click', startRecording);
+  $('stopBtn')?.addEventListener('click', stopRecording);
+  $('pauseBtn')?.addEventListener('click', pauseRecording);
+
+  $('themeToggle')?.addEventListener('click', () => {
+    const pref = cycleTheme();
+    showToast(pref === 'system' ? t('themeToggle') : pref === 'dark' ? t('themeDark') : t('themeLight'));
+  });
+
+  $('installBtn')?.addEventListener('click', async () => {
+    const ok = await promptInstall();
+    if (!ok) showToast(t('installHint'));
+  });
+
+  document.querySelectorAll('.mode-option').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const mode = btn.dataset.mode;
+      if (mode === state.mode) return;
+      state.mode = mode;
+      localStorage.setItem(STORAGE_KEYS.mode, mode);
+      updateModeUI();
+      if (mode === 'local' && !isReady()) {
+        setModelStatus('loading');
+        loadModel(state.localModel);
+      }
+      if (mode === 'cloud' && !isCloudConfigured()) {
+        showToast(t('cloudConfigRequired'));
+      }
+    });
+  });
+
+  document.querySelectorAll('.model-option').forEach((btn) => {
+    btn.addEventListener('click', () => {
+        selectLocalModel(btn.dataset.model);
+    });
+  });
+
+  $('providerSelect')?.addEventListener('change', (e) => selectProvider(e.target.value));
+
+  const saveBtn = $('saveApiKeyBtn');
+  if (saveBtn) {
+    saveBtn.addEventListener('click', () => {
+      setCloudKey(state.provider, ($('apiKeyInput')?.value || '').trim());
+      setCloudBase(state.provider, ($('apiBaseInput')?.value || '').trim());
+      setCloudModel(state.provider, ($('apiModelInput')?.value || '').trim());
+      const type = $('apiTypeSelect')?.value;
+      if (type) localStorage.setItem(STORAGE_KEYS.apiType(state.provider), type);
+      showToast(t('apiKeySaved'));
+      updateCloudConfigUI();
+      setModelStatus();
+    });
+  }
+
+  $('apiKeyInput')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') $('saveApiKeyBtn')?.click();
+  });
+
+  document.querySelectorAll('.lang-option').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.contentLang = btn.dataset.lang;
+      setLang(btn.dataset.lang);
+    });
+  });
+
+  const uploadArea = $('uploadArea');
+  const fileInput = $('fileInput');
+  if (uploadArea) {
+    uploadArea.addEventListener('click', (e) => {
+      if (e.target.closest('a, button')) return;
+      fileInput?.click();
+    });
+    uploadArea.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        fileInput?.click();
+      }
+    });
+    uploadArea.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      uploadArea.classList.add('drag-over');
+    });
+    uploadArea.addEventListener('dragleave', () => uploadArea.classList.remove('drag-over'));
+    uploadArea.addEventListener('drop', (e) => {
+      e.preventDefault();
+      uploadArea.classList.remove('drag-over');
+      const file = e.dataTransfer?.files?.[0];
+      if (file) handleFileUpload(file);
+    });
+  }
+  if (fileInput) {
+    fileInput.addEventListener('change', (e) => {
+      const file = e.target.files?.[0];
+      if (file) handleFileUpload(file);
+      e.target.value = '';
+    });
+  }
+
+  $('searchInput')?.addEventListener('input', () => {
+    // The history module owns the debounced search.
+  });
+
+  $('clearCacheBtn')?.addEventListener('click', async () => {
+    const ok = await showDialog({
+      title: t('clearCache'),
+      body: t('clearCacheConfirm'),
+      confirmLabel: t('clearCache'),
+      cancelLabel: t('statusIdle'),
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      clearModelCache(state.localModel);
+      await clearAllData();
+    } catch (err) {
+      console.warn('清除缓存时出错:', err);
+    }
+    window.location.reload();
+  });
+
+  $('exportAllBtn')?.addEventListener('click', () => exportAll('txt'));
+
+  document.addEventListener('keydown', handleKeyboard);
+
+  window.addEventListener('online', updateOnlineStatus);
+  window.addEventListener('offline', updateOnlineStatus);
+  window.addEventListener('beforeunload', () => stopAllAudio());
+}
+
+function handleKeyboard(event) {
+  const tag = event.target?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || event.target?.isContentEditable) {
+    return;
+  }
+
+  if (event.code === 'Space' && !event.ctrlKey && !event.metaKey) {
+    event.preventDefault();
+    if (state.recording) stopRecording();
+    else startRecording();
+    return;
+  }
+  if (event.ctrlKey || event.metaKey) {
+    const key = event.key.toLowerCase();
+    if (key === 'e') {
+      event.preventDefault();
+      exportAll('txt');
+    } else if (key === 'f') {
+      event.preventDefault();
+      $('searchInput')?.focus();
+    } else if (key === 't') {
+      event.preventDefault();
+      cycleTheme();
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Boot                                                                */
+/* ------------------------------------------------------------------ */
 
 function initAudioMeter() {
   const meter = $('audioMeter');
   if (!meter) return;
-  const BAR_COUNT = 16;
-  for (let i = 0; i < BAR_COUNT; i++) {
+  meter.innerHTML = '';
+  for (let i = 0; i < 16; i++) {
     const bar = document.createElement('div');
     bar.className = 'audio-bar';
     bar.style.height = '3px';
@@ -114,703 +921,141 @@ function initAudioMeter() {
   }
 }
 
-function init() {
+function updateLanguageUI() {
+  document.querySelectorAll('.lang-option').forEach((btn) => {
+    const active = btn.dataset.lang === state.contentLang;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  });
+}
+
+async function init() {
   initTheme();
-  if (currentMode === 'local') {
-    if (CLOUD_MODEL_TO_PROVIDER[currentModelId]) {
-      currentModelId = 'Xenova/whisper-tiny';
-      localStorage.setItem('vtw-model', currentModelId);
-    }
-    initWorker();
-    loadModel(currentModelId);
-  }
-  initHistory();
-  bindEvents();
+  applyTranslations();
+
+  renderModelOptions();
+  renderProviderOptions();
   initAudioMeter();
-  updateModelStatus();
-  updateLangUI();
-  updateThemeUI();
-  updateModelSelect();
-  updateOnlineStatus();
-  updateModeUI();
-  updateCloudConfigUI();
-  window.addEventListener('online', updateOnlineStatus);
-  window.addEventListener('offline', updateOnlineStatus);
-}
 
-function bindEvents() {
-  const startBtn = $('startBtn');
-  const stopBtn = $('stopBtn');
-  const pauseBtn = $('pauseBtn');
-  const uploadArea = $('uploadArea');
+  // Keep the file picker in sync with the accepted format list.
   const fileInput = $('fileInput');
-  const searchInput = $('searchInput');
-  const exportAllBtn = $('exportAllBtn');
-  const clearCacheBtn = $('clearCacheBtn');
-  const themeToggle = $('themeToggle');
-  const saveApiKeyBtn = $('saveApiKeyBtn');
-  const apiKeyInput = $('apiKeyInput');
-  if (startBtn) startBtn.addEventListener('click', startRecording);
-  if (stopBtn) stopBtn.addEventListener('click', stopRecording);
-  if (pauseBtn) pauseBtn.addEventListener('click', pauseRecording);
-  if (themeToggle) themeToggle.addEventListener('click', toggleTheme);
+  if (fileInput) fileInput.setAttribute('accept', `audio/*,${ACCEPTED_EXTENSIONS}`);
 
-  document.querySelectorAll('.mode-option').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const mode = btn.dataset.mode;
-      if (mode === currentMode) return;
-      document.querySelectorAll('.mode-option').forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
-      currentMode = mode;
-      localStorage.setItem('vtw-mode', currentMode);
-      updateModeUI();
-      if (currentMode === 'local') {
-        if (CLOUD_MODEL_TO_PROVIDER[currentModelId]) {
-          currentModelId = 'Xenova/whisper-tiny';
-          localStorage.setItem('vtw-model', currentModelId);
-          updateModelSelect();
-        }
-        if (!isReady()) {
-          updateModelStatus('loading');
-          loadModel(currentModelId);
-        }
-      } else if (currentMode === 'cloud' && !isCloudReady()) {
-        showToast(getString('cloudConfigRequired'));
-      }
-    });
-  });
-
-  const providerSelect = $('providerSelect');
-  const apiBaseInput = $('apiBaseInput');
-  const modelNameInput = $('modelNameInput');
-  const apiTypeSelect = $('apiTypeSelect');
-
-  if (providerSelect) {
-    providerSelect.addEventListener('change', () => {
-      currentProvider = providerSelect.value;
-      localStorage.setItem('vtw-provider', currentProvider);
-      updateCloudConfigUI();
-    });
-  }
-
-  if (saveApiKeyBtn && apiKeyInput) {
-    saveApiKeyBtn.addEventListener('click', () => {
-      const key = apiKeyInput.value.trim();
-      if (!key) return;
-      setCloudKey(currentProvider, key);
-      setCloudBase(currentProvider, (apiBaseInput ? apiBaseInput.value.trim() : ''));
-      setCloudModel(currentProvider, (modelNameInput ? modelNameInput.value.trim() : ''));
-      if (currentProvider === 'custom' && apiTypeSelect) {
-        localStorage.setItem('vtw-type-custom', apiTypeSelect.value);
-      }
-      showToast(getString('apiKeySaved'));
-      updateCloudConfigUI();
-    });
-    apiKeyInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') saveApiKeyBtn.click();
-    });
-  }
-
-  document.querySelectorAll('.lang-option').forEach(btn => {
-    btn.addEventListener('click', () => {
-      document.querySelectorAll('.lang-option').forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
-      currentLanguage = btn.dataset.lang;
-      setLang(currentLanguage);
-    });
-  });
-
-  onLangChange(() => updateLangUI());
-
-  if (uploadArea) {
-    uploadArea.addEventListener('click', () => fileInput?.click());
-    uploadArea.addEventListener('dragover', (e) => { e.preventDefault(); uploadArea.classList.add('drag-over'); });
-    uploadArea.addEventListener('dragleave', () => uploadArea.classList.remove('drag-over'));
-    uploadArea.addEventListener('drop', (e) => {
-      e.preventDefault();
-      uploadArea.classList.remove('drag-over');
-      const file = e.dataTransfer.files[0];
-      if (file) handleFileUpload(file);
-    });
-  }
-
-  if (fileInput) {
-    fileInput.addEventListener('change', (e) => {
-      if (e.target.files[0]) handleFileUpload(e.target.files[0]);
-      e.target.value = '';
-    });
-  }
-
-  if (searchInput) {
-    searchInput.addEventListener('input', (e) => {
-      filterHistory(e.target.value || null, null, null);
-    });
-  }
-
-  if (exportAllBtn) exportAllBtn.addEventListener('click', () => exportAll('txt'));
-  if (clearCacheBtn) clearCacheBtn.addEventListener('click', clearCache);
-
-  document.querySelectorAll('.model-option').forEach(btn => {
-    btn.addEventListener('click', async () => {
-      const modelId = btn.dataset.model;
-      if (modelId === currentModelId) return;
-
-      const providerId = CLOUD_MODEL_TO_PROVIDER[modelId];
-
-      if (providerId) {
-        currentProvider = providerId;
-        localStorage.setItem('vtw-provider', currentProvider);
-        if (!isCloudReady()) {
-          showToast(getString('cloudConfigRequired'));
-        }
-        document.querySelectorAll('.model-option').forEach(b => b.classList.remove('active'));
-        btn.classList.add('active');
-        currentModelId = modelId;
-        currentMode = 'cloud';
-        localStorage.setItem('vtw-model', currentModelId);
-        localStorage.setItem('vtw-mode', currentMode);
-        updateModeUI();
-        updateCloudConfigUI();
-        updateModelStatus('ready');
-        return;
-      }
-
-      if (isDownloadableModel(modelId)) {
-        const size = getDownloadSize(modelId);
-        const proceed = await showConfirmDialog(
-          getString('downloadTitle'),
-          getString('downloadConfirm').replace('{size}', size)
-        );
-        if (!proceed) return;
-        showDownloadDialog(
-          getString('downloadTitle'),
-          `正在下载 ${modelId.replace('Xenova/', '')}...`
-        );
-      }
-
-      document.querySelectorAll('.model-option').forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
-      currentModelId = modelId;
-      currentMode = 'local';
-      localStorage.setItem('vtw-model', currentModelId);
-      localStorage.setItem('vtw-mode', currentMode);
-      updateModeUI();
-      updateModelStatus('loading');
-      loadModel(currentModelId);
-    });
-  });
-
-  document.addEventListener('keydown', handleKeyboard);
-
-  document.addEventListener('model:loaded', () => {
-    hideDownloadDialog();
-    updateModelStatus('ready');
-  });
-
-  document.addEventListener('model:error', (e) => {
-    hideDownloadDialog();
-    console.error('Model load error:', e.detail.message);
-    showToast(getString('modelLoadFailed'));
-    if (currentModelId.includes('large-v3-turbo')) {
-      currentModelId = 'Xenova/whisper-small';
-      localStorage.setItem('vtw-model', currentModelId);
-      updateModelSelect();
-      updateModelStatus('loading');
-      showToast('Turbo 加载失败，已回退到 Small');
-      loadModel(currentModelId);
-    } else {
-      updateModelStatus('error', e.detail.message);
-    }
-  });
-
-  document.addEventListener('model:progress', (e) => {
-    const { loaded, total } = e.detail;
-    const pct = total > 0 ? Math.round((loaded / total) * 100) : 0;
-    updateModelStatus('loading', pct);
-  });
-
-  document.addEventListener('model:download-progress', (e) => {
-    const modal = document.getElementById('downloadModal');
-    const { loaded, total } = e.detail;
-    downloadTotalLoaded = loaded;
-    downloadTotalSize = total;
-    const pct = total > 0 ? Math.round((loaded / total) * 100) : 0;
-    if (isDownloadableModel(currentModelId) && modal?.classList.contains('hidden') && loaded < total) {
-      showDownloadDialog(getString('downloadTitle'), `${currentModelId.replace('Xenova/', '')} ${getString('downloadProgress')}`);
-    }
-    updateDownloadProgress(pct, loaded, total);
-  });
-
-  document.addEventListener('model:status', (e) => {
-    const { cached, complete } = e.detail;
-    if (cached && complete) {
-      hideDownloadDialog();
-    }
-  });
-
-}
-
-function handleKeyboard(e) {
-  if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.contentEditable === 'true') return;
-
-  if (e.code === 'Space' && !e.ctrlKey && !e.metaKey) {
-    e.preventDefault();
-    if (isRecording) stopRecording();
-    else startRecording();
-  }
-  if (e.ctrlKey && e.key === 'e') {
-    e.preventDefault();
-    exportAll('txt');
-  }
-  if (e.ctrlKey && e.key === 'f') {
-    e.preventDefault();
-    const el = $('searchInput');
-    if (el) el.focus();
-  }
-  if (e.ctrlKey && e.key === 't') {
-    e.preventDefault();
-    toggleTheme();
-    updateThemeUI();
-  }
-}
-
-function updateModelStatus(state, progressOrMsg) {
-  const el = $('modelStatus');
-  if (!el) return;
-
-  if (currentMode === 'cloud') {
-    const provider = getProviderConfig(currentProvider);
-    const ready = isCloudReady();
-    el.innerHTML = `<span class="model-loading-icon">☁️</span> ${escapeHtml(provider.name)} · ${ready ? '✅ ' + escapeHtml(getString('cloudReady')) : '❌ ' + escapeHtml(getString('cloudNeedKey'))}`;
-    el.className = 'model-status model-ready';
-    return;
-  }
-
-  const isTurbo = currentModelId.includes('large-v3-turbo');
-  const isSmall = currentModelId.includes('whisper-small');
-  const isMiMo = currentModelId.includes('mimo-v2.5');
-  const note = isTurbo ? ` <span class="model-turbo-note">(${getString('modelTurboNote')})</span>` :
-    isSmall ? ` <span class="model-turbo-note">(${getString('modelSmallNote')})</span>` :
-    isMiMo ? ` <span class="model-turbo-note">(${getString('modelMiMoNote')})</span>` : '';
-  if (state === 'loading') {
-    const pct = typeof progressOrMsg === 'number' ? ` ${progressOrMsg}%` : '';
-    el.innerHTML = `<span class="model-loading-icon">⏳</span> ${getString('modelLoading')}${pct}...${note}`;
-    el.className = 'model-status model-loading';
-  } else if (state === 'ready') {
-    el.innerHTML = `<span class="model-loading-icon">✅</span> ${getString('modelReady')}${note}`;
-    el.className = 'model-status model-ready';
-  } else if (state === 'error') {
-    el.innerHTML = `<span class="model-loading-icon">❌</span> ${progressOrMsg || '加载失败'}${note}`;
-    el.className = 'model-status model-loading';
-  } else {
-    el.innerHTML = `<span class="model-loading-icon">⚡</span> ${getString('statusLoading')}...${note}`;
-    el.className = 'model-status model-loading';
-  }
-}
-
-function updateLangUI() {
-  document.querySelectorAll('.lang-option').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset.lang === currentLanguage);
-  });
-}
-
-function updateThemeUI() {
-  const btn = $('themeToggle');
-  if (btn) btn.textContent = getTheme() === 'dark' ? '☀️' : '🌙';
-}
-
-function updateModelSelect() {
-  document.querySelectorAll('.model-option').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset.model === currentModelId);
-  });
-}
-
-function updateModeUI() {
-  document.querySelectorAll('.mode-option').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset.mode === currentMode);
-  });
-  const apiKeySection = $('apiKeySection');
-  if (apiKeySection) {
-    apiKeySection.classList.toggle('hidden', currentMode !== 'cloud');
-  }
-  updateCloudConfigUI();
-  updateModelStatus();
-}
-
-function updateCloudConfigUI() {
-  const providerSelect = $('providerSelect');
-  const input = $('apiKeyInput');
-  const baseInput = $('apiBaseInput');
-  const modelInput = $('modelNameInput');
-  const typeRow = $('apiTypeRow');
-  const typeSelect = $('apiTypeSelect');
-  if (providerSelect) providerSelect.value = currentProvider;
-  if (input) input.value = getCloudKey(currentProvider);
-  if (baseInput) baseInput.value = getCloudBase(currentProvider);
-  if (modelInput) modelInput.value = getCloudModel(currentProvider);
-  if (typeSelect) typeSelect.value = getCloudApiType(currentProvider);
-  if (typeRow) typeRow.classList.toggle('hidden', currentProvider !== 'custom');
-}
-
-function updateOnlineStatus() {
-  const el = $('onlineStatus');
-  if (el) {
-    el.textContent = navigator.onLine ? getString('online') : getString('offline');
-    el.className = navigator.onLine ? 'online-indicator' : 'online-indicator offline';
-  }
-}
-
-function isCloudReady() {
-  if (currentMode !== 'cloud') return false;
-  return !!(getCloudKey(currentProvider) && getCloudBase(currentProvider) && getCloudModel(currentProvider));
-}
-
-async function startRecording() {
-  if (isRecording) return;
-
-  if (currentMode === 'local' && !isReady()) {
-    showToast('模型尚未就绪，请稍候');
-    return;
-  }
-  if (currentMode === 'cloud' && !isCloudReady()) {
-    showToast(getString('cloudConfigRequired'));
-    return;
-  }
-
-  currentSegments = [];
-
-  recorder.onStop = async (blob) => {
-    if (currentSegments.length > 0) {
-      const fullText = currentSegments.map(s => s.text).join(' ').trim();
-      try {
-        await addRecording({
-          audioBlob: blob,
-          transcript: fullText || '（无语音识别文本）',
-          language: currentLanguage,
-          source: 'mic',
-          segments: currentSegments,
-          model: getEffectiveModel()
-        });
-        showToast('已保存到历史记录');
-        refreshHistory();
-      } catch (err) {
-        console.error('保存失败:', err);
-        showToast('保存失败');
-      }
-    }
-    isRecording = false;
-    updateControlUI();
-  };
-
-  recorder.onAnalyser = (data) => updateAudioMeter(data);
-
+  // Migrate any data left behind by earlier releases.
   try {
-    await recorder.start();
-    recorder.resetChunkIndex();
-    isRecording = true;
-    recordingStartTime = Date.now() / 1000;
-    lastChunkEndTime = 0;
-    totalDecodedSamples = 0;
-    lastRenderedCount = 0;
-    updateControlUI();
-    startChunkedTranscription();
+    await initStorage();
   } catch (err) {
-    showToast(err.message);
-  }
-}
-
-function startChunkedTranscription() {
-  const CHUNK_MS = 8000;
-
-  function updateTranscriptionStatus(transcribing) {
-    const statusBadge = $('statusBadge');
-    if (!statusBadge || !isRecording) return;
-    if (transcribing) {
-      statusBadge.innerHTML = `<i class="fas fa-circle recording"></i> ${getString('statusRecording')} <span class="rec-timer" id="recTimer">00:00</span> · <span style="color:#f59e0b">转写中...</span>`;
-    } else {
-      statusBadge.innerHTML = `<i class="fas fa-circle"></i> ${getString('statusRecording')} <span class="rec-timer" id="recTimer">00:00</span>`;
-    }
+    console.error('存储初始化失败:', err);
   }
 
-  chunkTimer = setInterval(async () => {
-    if (!isRecording || recorder.isPaused) return;
-    if (currentMode === 'local' && !isReady()) return;
-    if (currentMode === 'cloud' && !isCloudReady()) return;
-    if (isTranscribing) return;
+  updateLanguageUI();
+  updateLocalModelUI();
+  updateModeUI();
+  updateControlState();
+  updateOnlineStatus();
+  setStatusBadge('idle');
 
-    const blob = recorder.getAllChunksBlob();
-    if (blob.size < 1000) return;
+  bindEvents();
+  initHistory();
+  updateStorageUsage();
 
-    isTranscribing = true;
-    updateTranscriptionStatus(true);
-    try {
-      const { audioData, duration } = await decodeAudioFileShared(blob);
-
-      const newAudioData = audioData.slice(totalDecodedSamples);
-      const newDuration = newAudioData.length / 16000;
-      totalDecodedSamples = audioData.length;
-
-      if (newAudioData.length === 0) return;
-
-      const rms = computeRMS(newAudioData);
-      if (rms < 0.005) {
-        lastChunkEndTime += newDuration;
-        return;
-      }
-
-      const transcribeOpts = currentMode === 'cloud'
-        ? getCloudTranscribeOpts()
-        : {};
-      const result = await transcribe(newAudioData, currentLanguage, transcribeOpts);
-
-      if (result.chunks && result.chunks.length) {
-        result.chunks.forEach(c => {
-          const text = c.text.trim();
-          if (!text) return;
-          let start, end;
-          if (currentMode === 'cloud') {
-            start = lastChunkEndTime;
-            end = lastChunkEndTime + newDuration;
-          } else {
-            start = lastChunkEndTime + c.start;
-            end = lastChunkEndTime + c.end;
-          }
-          if (start < lastChunkEndTime) return;
-          const isDupe = currentSegments.some(s => {
-            const timeOverlap = Math.min(end, s.end) - Math.max(start, s.start);
-            const minDur = Math.min(end - start, s.end - s.start);
-            return minDur > 0 && timeOverlap / minDur > 0.5;
-          });
-          if (!isDupe) {
-            currentSegments.push({ start, end, text });
-          }
-        });
-        updateLiveDisplay();
-      } else if (result.text && result.text.trim()) {
-        const start = lastChunkEndTime;
-        const end = lastChunkEndTime + newDuration;
-        currentSegments.push({ start, end, text: result.text.trim() });
-        updateLiveDisplay();
-      }
-
-      lastChunkEndTime += newDuration;
-    } catch (err) {
-      console.warn('实时转写失败:', err);
-      showToast('转写失败: ' + err.message);
-    } finally {
-      isTranscribing = false;
-      updateTranscriptionStatus(false);
-    }
-  }, CHUNK_MS);
-}
-
-function pauseRecording() {
-  if (!isRecording) return;
-  const btn = $('pauseBtn');
-  if (recorder.isPaused) {
-    recorder.resume();
-    if (btn) btn.innerHTML = '<i class="fas fa-pause"></i>';
-  } else {
-    recorder.pause();
-    if (btn) btn.innerHTML = '<i class="fas fa-play"></i>';
-  }
-  updateControlUI();
-}
-
-function stopRecording() {
-  if (!isRecording) return;
-  if (chunkTimer) {
-    clearInterval(chunkTimer);
-    chunkTimer = null;
-  }
-  isTranscribing = false;
-  abortTranscription();
-  recorder.stop();
-  isRecording = false;
-  updateControlUI();
-}
-
-function updateControlUI() {
-  const startBtn = $('startBtn');
-  const stopBtn = $('stopBtn');
-  const pauseBtn = $('pauseBtn');
-  const statusBadge = $('statusBadge');
-
-  if (isRecording) {
-    if (startBtn) startBtn.disabled = true;
-    if (stopBtn) stopBtn.disabled = false;
-    if (pauseBtn) pauseBtn.disabled = false;
-    const meter = $('audioMeter');
-    if (meter) meter.style.opacity = '1';
-    if (statusBadge) {
-      if (recorder.isPaused) {
-        statusBadge.innerHTML = `<i class="fas fa-circle"></i> ${getString('statusPaused')}`;
-        statusBadge.className = 'status-badge paused';
-      } else {
-        statusBadge.innerHTML = `<i class="fas fa-circle"></i> ${getString('statusRecording')} <span class="rec-timer" id="recTimer">00:00</span>`;
-        statusBadge.className = 'status-badge recording';
-        startTimer();
-      }
-    }
-  } else {
-    if (startBtn) startBtn.disabled = false;
-    if (stopBtn) stopBtn.disabled = true;
-    if (pauseBtn) pauseBtn.disabled = true;
-    if (statusBadge) {
-      statusBadge.innerHTML = `<i class="fas fa-circle"></i> ${getString('statusIdle')}`;
-      statusBadge.className = 'status-badge';
-    }
-    stopTimer();
-    const meter = $('audioMeter');
-    if (meter) meter.style.opacity = '0';
-  }
-}
-
-let timerInterval;
-function startTimer() {
-  stopTimer();
-  timerInterval = setInterval(() => {
-    const timerEl = $('recTimer');
-    if (timerEl) timerEl.textContent = formatTime(recorder.getElapsed());
-  }, 500);
-}
-function stopTimer() {
-  if (timerInterval) { clearInterval(timerInterval); timerInterval = null; }
-}
-
-function updateLiveDisplay() {
-  const el = $('segmentList');
-  if (!el) return;
-  if (currentSegments.length === 0) {
-    el.innerHTML = '<div class="live-placeholder">点击开始，对着麦克风说话...</div>';
-    lastRenderedCount = 0;
-    return;
-  }
-
-  const placeholder = el.querySelector('.live-placeholder');
-  if (placeholder) placeholder.remove();
-
-  const newSegs = currentSegments.slice(lastRenderedCount);
-  if (newSegs.length === 0) return;
-
-  const frag = document.createDocumentFragment();
-  newSegs.forEach(s => {
-    const div = document.createElement('div');
-    div.className = 'segment-item';
-    div.innerHTML = `<span class="segment-time">${formatTime(s.start)}–${formatTime(s.end)}</span><span class="segment-text">${escapeHtml(s.text)}</span>`;
-    frag.appendChild(div);
-  });
-  el.appendChild(frag);
-  lastRenderedCount = currentSegments.length;
-  el.scrollTop = el.scrollHeight;
-}
-
-function updateAudioMeter(data) {
-  const meter = $('audioMeter');
-  if (!meter) return;
-  const bars = meter.querySelectorAll('.audio-bar');
-  const step = Math.floor(data.length / bars.length);
-  bars.forEach((bar, i) => {
-    const value = data[i * step] || 0;
-    const height = Math.max(3, (value / 255) * 24);
-    bar.style.height = height + 'px';
-  });
-}
-
-async function handleFileUpload(file) {
-  const validation = validateAudioFile(file);
-  if (!validation.valid) {
-    showToast(validation.error);
-    return;
-  }
-
-  if (currentMode === 'local' && !isReady()) {
-    showToast('模型尚未就绪，请稍候');
-    return;
-  }
-  if (currentMode === 'cloud' && !isCloudReady()) {
-    showToast(getString('cloudConfigRequired'));
-    return;
-  }
-
-  const statusEl = $('modelStatus');
-  const progressContainer = $('progressContainer');
-  const progressFill = $('progressFill');
-
-  const transcribeOpts = currentMode === 'cloud'
-    ? { ...getCloudTranscribeOpts(), timeout: 1800000 }
-    : { timeout: 1800000 };
-
-  if (statusEl) statusEl.innerHTML = `📁 ${file.name}`;
-  if (progressContainer) progressContainer.style.display = 'block';
-  if (progressFill) progressFill.style.width = '10%';
-
-  try {
-    if (statusEl) statusEl.innerHTML = '🔊 解码音频...';
-    if (progressFill) progressFill.style.width = '30%';
-    const { audioData, duration } = await decodeAudioFile(file);
-
-    if (statusEl) statusEl.innerHTML = '⏳ 分块处理...';
-    if (progressFill) progressFill.style.width = '40%';
-    const chunks = splitAudioChunks(audioData, 30, 5);
-    const allChunks = [];
-    let fullText = '';
-
-    for (let i = 0; i < chunks.length; i++) {
-      if (statusEl) statusEl.innerHTML = `⏳ 处理 ${i + 1}/${chunks.length}...`;
-      if (progressFill) progressFill.style.width = `${40 + (i / chunks.length) * 50}%`;
-      const result = await transcribe(chunks[i], currentLanguage, transcribeOpts);
-      if (result.chunks) {
-        const stepSec = 30 - 5;
-        const offset = i * stepSec;
-        result.chunks.forEach(c => {
-          allChunks.push({ start: offset + c.start, end: offset + c.end, text: c.text });
-        });
-      }
-      fullText += result.text + ' ';
-    }
-
-    const blob = new Blob([await file.arrayBuffer()], { type: file.type });
-    await addRecording({
-      audioBlob: blob,
-      transcript: fullText.trim(),
-      language: currentLanguage,
-      source: 'upload',
-      segments: allChunks,
-      model: getEffectiveModel()
-    });
-
-    currentSegments = allChunks;
-    updateLiveDisplay();
-
-    if (statusEl) statusEl.innerHTML = '✅ 完成';
-    if (progressFill) progressFill.style.width = '100%';
-    showToast('识别完成');
+  onLangChange(() => {
+    applyTranslations();
+    updateLanguageUI();
+    document.title = t('appTitle');
     refreshHistory();
-    setTimeout(() => { if (progressContainer) progressContainer.style.display = 'none'; }, 2000);
+  });
+  document.title = t('appTitle');
 
-  } catch (err) {
-    console.error('识别失败:', err);
-    if (statusEl) statusEl.innerHTML = '❌ 失败';
-    showToast('识别失败: ' + err.message);
-    if (progressFill) progressFill.style.width = '0%';
+  updateThemeButton();
+  onThemeChange(updateThemeButton);
+
+  // Worker events.
+  on('model:loading', () => setModelStatus('loading'));
+  on('model:progress', ({ loaded, total }) => {
+    const pct = total > 0 ? Math.round((loaded / total) * 100) : 0;
+    setModelStatus('loading', pct);
+  });
+  on('model:download-progress', ({ loaded, total }) => {
+    const pct = total > 0 ? Math.round((loaded / total) * 100) : 0;
+    showDownloadProgress(pct, loaded, total);
+  });
+  on('model:loaded', () => {
+    hideDownloadProgress();
+    setModelStatus('ready');
+  });
+  on('model:error', ({ message }) => {
+    hideDownloadProgress();
+    console.error('Model load error:', message);
+    setModelStatus('error', describeError({ message }));
+    showErrorToast(t('modelLoadFailed'));
+  });
+
+  // Local model.
+  if (state.mode === 'local') {
+    setModelStatus('loading');
+    loadModel(state.localModel);
+  } else {
+    setModelStatus();
+  }
+
+  // PWA integration.
+  watchInstallPrompt();
+  onPwaEvent('install-available', () => {
+    const btn = $('installBtn');
+    if (btn) {
+      btn.hidden = false;
+      btn.classList.add('visible');
+    }
+  });
+  onPwaEvent('update-available', ({ registration }) => {
+    const banner = $('updateBanner');
+    if (!banner) return;
+    banner.hidden = false;
+    banner.querySelector('[data-action="update"]')?.addEventListener('click', () => {
+      applyUpdate(registration);
+    });
+  });
+  registerServiceWorker();
+
+  const action = handleLaunchParams();
+  if (action === 'record') {
+    setTimeout(() => startRecording(), 300);
+  } else if (action === 'upload') {
+    setTimeout(() => $('fileInput')?.click(), 300);
+  }
+
+  // A file shared from another app, or opened through the file handler.
+  watchLaunchQueue(async (file) => {
+    if (file) await handleSharedFile(file);
+  });
+  if (new URLSearchParams(window.location.search).get('share')) {
+    const shared = await consumeSharedFile();
+    if (shared) {
+      await handleSharedFile(shared);
+    } else {
+      showErrorToast(t('uploadUnsupported'));
+    }
+  }
+
+  if (!isStandalone()) {
+    const btn = $('installBtn');
+    if (btn && canInstall()) btn.hidden = false;
   }
 }
 
-async function clearCache() {
-  if (!confirm('确定清除所有缓存并刷新？这将同时清除已下载的模型文件。')) return;
-
-  try {
-    clearModelCache(currentModelId);
-  } catch {}
-
-  if ('caches' in window) {
-    const keys = await caches.keys();
-    await Promise.all(keys.map(k => caches.delete(k)));
-  }
-  try { indexedDB.deleteDatabase('transformers-cache'); } catch {}
-  try { indexedDB.deleteDatabase('vtw-model-cache'); } catch {}
-  location.reload();
+/** Maps the theme preference onto the toggle button label. */
+function updateThemeButton() {
+  const btn = $('themeToggle');
+  if (!btn) return;
+  const pref = localStorage.getItem(STORAGE_KEYS.theme) || 'system';
+  btn.textContent = pref === 'system' ? '🖥️' : pref === 'dark' ? '☀️' : '🌙';
+  btn.setAttribute('aria-label', t('themeToggle'));
+  btn.title = t('themeToggle');
 }
 
-document.addEventListener('DOMContentLoaded', init);
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', init);
+} else {
+  init();
+}

@@ -1,0 +1,12 @@
+{
+  "name": "vtow-tools",
+  "private": true,
+  "type": "module",
+  "description": "Build tooling for the VtoW PWA. Not required to run the app.",
+  "scripts": {
+    "build:vendor": "node build-vendor.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

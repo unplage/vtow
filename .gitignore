@@ -1,0 +1,8 @@
+# Vendor build tooling (artifacts in vendor/ are committed)
+tools/node_modules/
+tools/.cache/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp

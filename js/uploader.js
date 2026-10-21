@@ -1,71 +1,81 @@
-let _sharedCtx = null;
+/**
+ * Audio file decoding, resampling and chunking.
+ */
+import { AUDIO } from './config.js';
+
+let sharedContext = null;
 
 export function getSharedAudioContext() {
-  if (!_sharedCtx) _sharedCtx = new (window.AudioContext || window.webkitAudioContext)();
-  return _sharedCtx;
+  if (!sharedContext || sharedContext.state === 'closed') {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    sharedContext = new Ctx({ sampleRate: AUDIO.sampleRate });
+  }
+  return sharedContext;
 }
 
+/** Decodes any browser-supported audio file into 16 kHz mono PCM. */
 export async function decodeAudioFile(file) {
   const arrayBuffer = await file.arrayBuffer();
-  const audioContext = new (window.AudioContext || window.webkitAudioContext)();
-  try {
-    const audioBuffer = await audioContext.decodeAudioData(arrayBuffer);
-
-    const targetSr = 16000;
-    const duration = audioBuffer.duration;
-    const offlineCtx = new OfflineAudioContext(1, Math.ceil(duration * targetSr), targetSr);
-    const source = offlineCtx.createBufferSource();
-    source.buffer = audioBuffer;
-    source.connect(offlineCtx.destination);
-    source.start();
-    const rendered = await offlineCtx.startRendering();
-    const audioData = rendered.getChannelData(0);
-
-    return { audioData, duration };
-  } finally {
-    audioContext.close().catch(() => {});
-  }
+  const context = getSharedAudioContext();
+  const audioBuffer = await context.decodeAudioData(arrayBuffer);
+  return resampleToMono16k(audioBuffer);
 }
 
-export async function decodeAudioFileShared(blob) {
+/** Decodes a recorded blob into 16 kHz mono PCM. */
+export async function decodeAudioBlob(blob) {
   const arrayBuffer = await blob.arrayBuffer();
-  const ctx = getSharedAudioContext();
-  const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
-  const targetSr = 16000;
-  const duration = audioBuffer.duration;
-  const offlineCtx = new OfflineAudioContext(1, Math.ceil(duration * targetSr), targetSr);
-  const source = offlineCtx.createBufferSource();
-  source.buffer = audioBuffer;
-  source.connect(offlineCtx.destination);
-  source.start();
-  const rendered = await offlineCtx.startRendering();
-  const audioData = rendered.getChannelData(0);
-  return { audioData, duration };
+  const context = getSharedAudioContext();
+  const audioBuffer = await context.decodeAudioData(arrayBuffer);
+  return resampleToMono16k(audioBuffer);
 }
 
-export function splitAudioChunks(audioData, chunkDurationSec = 30, overlapSec = 5) {
-  const sampleRate = 16000;
-  const chunkSize = chunkDurationSec * sampleRate;
-  const overlapSize = overlapSec * sampleRate;
-  const step = chunkSize - overlapSize;
+async function resampleToMono16k(audioBuffer) {
+  const duration = audioBuffer.duration;
+  const frames = Math.max(1, Math.ceil(duration * AUDIO.sampleRate));
+  const offline = new OfflineAudioContext(1, frames, AUDIO.sampleRate);
+  const source = offline.createBufferSource();
+  source.buffer = audioBuffer;
+  source.connect(offline.destination);
+  source.start();
+  const rendered = await offline.startRendering();
+  return { audioData: rendered.getChannelData(0), duration };
+}
+
+/**
+ * Splits PCM into fixed-length chunks.
+ *
+ * Chunks do not overlap: overlapping windows duplicate speech at the seams,
+ * which showed up as repeated words in exported transcripts.
+ */
+export function splitAudioChunks(audioData, chunkDurationSec = AUDIO.fileChunkSec) {
+  const chunkSize = Math.max(1, Math.round(chunkDurationSec * AUDIO.sampleRate));
   const chunks = [];
-  for (let offset = 0; offset < audioData.length; offset += step) {
+  for (let offset = 0; offset < audioData.length; offset += chunkSize) {
     const end = Math.min(offset + chunkSize, audioData.length);
-    chunks.push(audioData.slice(offset, end));
+    chunks.push({
+      data: audioData.subarray(offset, end),
+      start: offset / AUDIO.sampleRate,
+      duration: (end - offset) / AUDIO.sampleRate,
+    });
     if (end >= audioData.length) break;
   }
   return chunks;
 }
 
+/** Validates an uploaded file before decoding it. */
 export function validateAudioFile(file) {
-  const maxSize = 200 * 1024 * 1024;
-  if (file.size > maxSize) {
-    return { valid: false, error: '文件过大 (>200MB)' };
+  if (!file) return { valid: false, error: 'no-file' };
+  if (file.size > AUDIO.maxUploadBytes) {
+    return { valid: false, error: 'too-large', size: file.size };
   }
-  const ext = file.name.split('.').pop().toLowerCase();
-  const allowed = ['mp3', 'wav', 'm4a', 'webm', 'ogg', 'flac', 'opus', 'aac'];
+  if (file.size === 0) return { valid: false, error: 'empty' };
+  const ext = (file.name.split('.').pop() || '').toLowerCase();
+  const allowed = ['mp3', 'wav', 'm4a', 'webm', 'ogg', 'flac', 'opus', 'aac', 'mp4', '3gp', 'amr', 'wma'];
   if (!allowed.includes(ext) && !file.type.startsWith('audio/')) {
-    return { valid: false, error: '不支持的文件格式' };
+    return { valid: false, error: 'unsupported' };
   }
   return { valid: true };
 }
+
+/** Human-readable list of accepted extensions, for the upload hint. */
+export const ACCEPTED_EXTENSIONS = '.mp3,.wav,.m4a,.webm,.ogg,.flac,.opus,.aac';

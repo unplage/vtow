@@ -1,196 +1,197 @@
-const CLOUD_TIMEOUT = 1200000;
+/**
+ * Cloud ASR clients (OpenAI-compatible and chat-completions audio APIs).
+ */
+import { AUDIO } from './config.js';
+import { bytesToBase64, encodeWav } from './util.js';
 
-export const CLOUD_PROVIDERS = {
-  mimo: {
-    id: 'mimo',
-    name: 'MiMo',
-    apiBase: 'https://api.xiaomimimo.com/v1',
-    defaultModel: 'mimo-v2.5-asr',
-    apiType: 'chat'
-  },
-  siliconflow: {
-    id: 'siliconflow',
-    name: '硅基流动 SiliconFlow',
-    apiBase: 'https://api.siliconflow.cn/v1',
-    defaultModel: 'FunAudioLLM/SenseVoiceSmall',
-    apiType: 'transcriptions'
-  },
-  custom: {
-    id: 'custom',
-    name: '自定义 Custom',
-    apiBase: '',
-    defaultModel: '',
-    apiType: 'transcriptions'
-  }
-};
-
-export function getProviderConfig(providerId) {
-  return CLOUD_PROVIDERS[providerId] || CLOUD_PROVIDERS.mimo;
-}
-
-function createWavBuffer(audioData, sampleRate = 16000) {
-  const numChannels = 1;
-  const bitsPerSample = 16;
-  const byteRate = sampleRate * numChannels * (bitsPerSample / 8);
-  const blockAlign = numChannels * (bitsPerSample / 8);
-  const dataSize = audioData.length * (bitsPerSample / 8);
-  const buffer = new ArrayBuffer(44 + dataSize);
-  const view = new DataView(buffer);
-
-  function writeString(offset, str) {
-    for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
-  }
-
-  writeString(0, 'RIFF');
-  view.setUint32(4, 36 + dataSize, true);
-  writeString(8, 'WAVE');
-  writeString(12, 'fmt ');
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, numChannels, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, byteRate, true);
-  view.setUint16(32, blockAlign, true);
-  view.setUint16(34, bitsPerSample, true);
-  writeString(36, 'data');
-  view.setUint32(40, dataSize, true);
-
-  let offset = 44;
-  for (let i = 0; i < audioData.length; i++, offset += 2) {
-    const s = Math.max(-1, Math.min(1, audioData[i]));
-    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
-  }
-
-  return buffer;
-}
-
-function bufferToBase64(buffer) {
-  const bytes = new Uint8Array(buffer);
-  const CHUNK_SIZE = 8192;
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
-    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK_SIZE));
-  }
-  return btoa(binary);
-}
-
-function floatToWavBase64(audioData, sampleRate = 16000) {
-  return bufferToBase64(createWavBuffer(audioData, sampleRate));
-}
+const DEFAULT_TIMEOUT = 120000;
 
 function buildResult(text, duration) {
+  const trimmed = (text || '').trim();
   return {
-    text: text.trim(),
-    chunks: text.trim() ? [{ start: 0, end: duration, text: text.trim() }] : []
+    text: trimmed,
+    chunks: trimmed ? [{ start: 0, end: duration, text: trimmed }] : [],
   };
 }
 
-function handleResponse(resp, label) {
-  if (!resp.ok) {
-    if (resp.status === 401) throw new Error('API Key 无效');
-    if (resp.status === 429) throw new Error('请求过于频繁，请稍后重试');
-    return resp.text().catch(() => '').then(err => {
-      throw new Error(`${label}失败 (${resp.status}): ${err}`);
-    });
+async function readErrorBody(response) {
+  try {
+    const text = await response.text();
+    if (!text) return '';
+    try {
+      const json = JSON.parse(text);
+      return json?.error?.message || json?.message || text;
+    } catch {
+      return text.slice(0, 300);
+    }
+  } catch {
+    return '';
   }
 }
 
-async function transcribeChat(audioData, language, cfg, timeout) {
-  const wavBase64 = floatToWavBase64(audioData);
-  const mimeSize = Math.ceil(wavBase64.length * 0.75);
+function throwForStatus(response, label) {
+  if (response.ok) return;
+  if (response.status === 401 || response.status === 403) {
+    const err = new Error('unauthorized');
+    err.code = 'unauthorized';
+    throw err;
+  }
+  if (response.status === 429) {
+    const err = new Error('rate-limited');
+    err.code = 'rate-limited';
+    throw err;
+  }
+  const err = new Error(`${label}: ${response.status}`);
+  err.code = 'http-error';
+  err.status = response.status;
+  return err;
+}
 
-  if (mimeSize > 10 * 1024 * 1024) {
-    throw new Error('音频文件过大，云端限制 10MB');
+/** Sends the audio to a chat-completions style endpoint. */
+async function transcribeChat(audioData, cfg, timeout) {
+  const wav = encodeWav(audioData, AUDIO.sampleRate);
+  const base64 = bytesToBase64(new Uint8Array(await wav.arrayBuffer()));
+
+  if (base64.length * 0.75 > AUDIO.maxCloudBytes) {
+    const err = new Error('audio-too-large');
+    err.code = 'audio-too-large';
+    throw err;
   }
 
   const body = {
     model: cfg.model,
-    messages: [{
-      role: 'user',
-      content: [{
-        type: 'input_audio',
-        input_audio: { data: `data:audio/wav;base64,${wavBase64}` }
-      }]
-    }]
+    messages: [
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'input_audio',
+            input_audio: { data: `data:audio/wav;base64,${base64}` },
+          },
+        ],
+      },
+    ],
   };
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
 
   try {
-    const resp = await fetch(`${cfg.apiBase}/chat/completions`, {
+    const response = await fetch(`${cfg.apiBase}/chat/completions`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': `Bearer ${cfg.apiKey}`
+        Authorization: `Bearer ${cfg.apiKey}`,
       },
       body: JSON.stringify(body),
-      signal: controller.signal
+      signal: controller.signal,
     });
 
-    await handleResponse(resp, '云端转写');
-    const data = await resp.json();
-    const text = data.choices?.[0]?.message?.content || '';
-    return buildResult(text, audioData.length / 16000);
+    if (!response.ok) {
+      const detail = await readErrorBody(response);
+      const err = throwForStatus(response, 'cloud');
+      err.message = detail ? `${err.message}: ${detail}` : err.message;
+      throw err;
+    }
+
+    const data = await response.json();
+    const content = data?.choices?.[0]?.message?.content;
+    const text = typeof content === 'string'
+      ? content
+      : Array.isArray(content)
+        ? content.map((p) => p?.text || '').join('')
+        : '';
+    return buildResult(text, audioData.length / AUDIO.sampleRate);
   } catch (err) {
-    if (err.name === 'AbortError') throw new Error('云端转写超时');
+    if (err.name === 'AbortError') {
+      const e = new Error('timeout');
+      e.code = 'timeout';
+      throw e;
+    }
+    if (err instanceof TypeError) {
+      const e = new Error('network');
+      e.code = 'network';
+      e.cause = err;
+      throw e;
+    }
     throw err;
   } finally {
     clearTimeout(timer);
   }
 }
 
-async function transcribeTranscriptions(audioData, language, cfg, timeout) {
-  const wavBuffer = createWavBuffer(audioData);
-
-  if (wavBuffer.byteLength > 10 * 1024 * 1024) {
-    throw new Error('音频文件过大，云端限制 10MB');
+/** Sends the audio to an OpenAI-compatible /audio/transcriptions endpoint. */
+async function transcribeTranscriptions(audioData, cfg, timeout) {
+  const wav = encodeWav(audioData, AUDIO.sampleRate);
+  if (wav.size > AUDIO.maxCloudBytes) {
+    const err = new Error('audio-too-large');
+    err.code = 'audio-too-large';
+    throw err;
   }
 
   const form = new FormData();
-  form.append('file', new Blob([wavBuffer], { type: 'audio/wav' }), 'audio.wav');
+  form.append('file', wav, 'audio.wav');
   form.append('model', cfg.model);
+  form.append('response_format', 'json');
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
 
   try {
-    const resp = await fetch(`${cfg.apiBase}/audio/transcriptions`, {
+    const response = await fetch(`${cfg.apiBase}/audio/transcriptions`, {
       method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${cfg.apiKey}`
-      },
+      headers: { Authorization: `Bearer ${cfg.apiKey}` },
       body: form,
-      signal: controller.signal
+      signal: controller.signal,
     });
 
-    await handleResponse(resp, '云端转写');
-    const data = await resp.json();
-    const text = data.text || data.choices?.[0]?.message?.content || '';
-    return buildResult(text, audioData.length / 16000);
+    if (!response.ok) {
+      const detail = await readErrorBody(response);
+      const err = throwForStatus(response, 'cloud');
+      err.message = detail ? `${err.message}: ${detail}` : err.message;
+      throw err;
+    }
+
+    const data = await response.json();
+    const text = data?.text || data?.choices?.[0]?.message?.content || '';
+    return buildResult(text, audioData.length / AUDIO.sampleRate);
   } catch (err) {
-    if (err.name === 'AbortError') throw new Error('云端转写超时');
+    if (err.name === 'AbortError') {
+      const e = new Error('timeout');
+      e.code = 'timeout';
+      throw e;
+    }
+    if (err instanceof TypeError) {
+      const e = new Error('network');
+      e.code = 'network';
+      e.cause = err;
+      throw e;
+    }
     throw err;
   } finally {
     clearTimeout(timer);
   }
 }
 
+/**
+ * Transcribes via a cloud provider.
+ *
+ * @param {Float32Array} audioData 16 kHz mono PCM
+ * @param {string} language
+ * @param {object} options {apiKey, apiBase, model, apiType, timeout}
+ */
 export async function transcribeCloud(audioData, language, options = {}) {
-  const apiKey = options.apiKey;
-  const apiBase = options.apiBase;
-  const model = options.model;
+  const { apiKey, apiBase, model } = options;
   const apiType = options.apiType || 'chat';
-  const timeout = options.timeout || CLOUD_TIMEOUT;
+  const timeout = options.timeout || DEFAULT_TIMEOUT;
 
-  if (!apiKey) throw new Error('请先设置 API Key');
-  if (!apiBase) throw new Error('请先设置 API 地址');
-  if (!model) throw new Error('请先设置模型名称');
+  if (!apiKey) throw new Error('missing-api-key');
+  if (!apiBase) throw new Error('missing-api-base');
+  if (!model) throw new Error('missing-api-model');
 
-  const cfg = { apiKey, apiBase, model };
+  const cfg = { apiKey, apiBase: apiBase.replace(/\/+$/, ''), model };
 
-  if (apiType === 'transcriptions') {
-    return transcribeTranscriptions(audioData, language, cfg, timeout);
-  }
-  return transcribeChat(audioData, language, cfg, timeout);
+  return apiType === 'transcriptions'
+    ? transcribeTranscriptions(audioData, cfg, timeout)
+    : transcribeChat(audioData, cfg, timeout);
 }

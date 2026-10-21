@@ -141,7 +141,7 @@
     // ==================== 配置区域 ====================
     const CONFIG = {
         // 可选：添加额外的匹配关键词,比如'voiceDB'
-        CUSTOM_KEYWORDS: [],
+        CUSTOM_KEYWORDS: ['vtow-db', 'vtw-model-cache', 'vtow-share', 'transformers-cache'],
         // 是否显示跳过的项目（调试用）
         SHOW_SKIPPED: true,
         // 严格模式：false = 更激进的匹配（推荐）
@@ -306,7 +306,9 @@
             } catch (e) {
                 // 尝试删除已知数据库
                 const knownDBs = [
-                    'WordLearnerDB',
+                    'vtow-db',
+                    'vtw-model-cache',
+                    'VoiceTranscriptDB_v2',
                     PWA_NAME + 'DB',
                     PWA_NAME
                 ];
@@ -318,6 +320,25 @@
                 }
             }
             
+            // 3b. Service Worker caches owned by this app
+            if ('caches' in window) {
+                const keys = await caches.keys();
+                for (const key of keys) {
+                    // 精确匹配本应用的缓存命名空间，避免误删同域下其他 PWA
+                    if (key.startsWith('pwa-cache::') && key.includes(`::${PWA_NAME}::`)) {
+                        await caches.delete(key);
+                        log(`✓ 删除缓存: ${key}`, 'success');
+                        clearedCache++;
+                    } else if (key === 'vtow-share' || key === 'transformers-cache') {
+                        await caches.delete(key);
+                        log(`✓ 删除缓存: ${key}`, 'success');
+                        clearedCache++;
+                    } else if (CONFIG.SHOW_SKIPPED) {
+                        log(`⊘ 跳过缓存: ${key}`, 'skip');
+                    }
+                }
+            }
+
             // 4. localStorage
             log('检查 localStorage...', 'info');
             const keysToRemove = [];

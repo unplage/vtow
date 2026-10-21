@@ -1,148 +1,270 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=yes, viewport-fit=cover">
-    <link rel="manifest" href="./manifest.json">
-    <meta name="theme-color" content="#1e293b">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>语音转写 · 会议版 (PWA)</title>
-    <link rel="stylesheet" href="https://cdn.bootcdn.net/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css">
+    <meta name="description" content="离线语音转写 PWA：实时录音与文件上传转写，本地 Whisper 推理，支持 MiMo / SiliconFlow 等云端 ASR。">
+    <meta name="theme-color" content="#4f46e5">
+    <meta name="color-scheme" content="light dark">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="VtoW">
+
+    <link rel="manifest" href="./manifest.json">
+    <link rel="icon" href="./icons/favicon.ico" sizes="any">
+    <link rel="icon" href="./icons/favicon-32.png" type="image/png" sizes="32x32">
+    <link rel="icon" href="./icons/favicon-16.png" type="image/png" sizes="16x16">
+    <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+    <link rel="mask-icon" href="./icons/mask-icon.svg" color="#4f46e5">
+
     <link rel="stylesheet" href="./css/style.css">
+
+    <script>
+      // Apply the stored theme before first paint to avoid a flash.
+      (function () {
+        try {
+          var pref = localStorage.getItem('vtw-theme') || 'system';
+          var dark = pref === 'dark' ||
+            (pref === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+          document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+        } catch (e) { /* storage unavailable */ }
+      })();
+    </script>
 </head>
 <body>
-    <div class="app-container">
+    <a class="skip-link" href="#mainContent">跳到主要内容</a>
 
-        <!-- Header -->
-        <div class="header">
+    <div class="app-container" id="mainContent">
+
+        <div class="update-banner" id="updateBanner" hidden role="status">
+            <span data-i18n="updateAvailable">发现新版本</span>
+            <button type="button" class="link-btn" data-action="update" data-i18n="updateAction">立即更新</button>
+        </div>
+
+        <header class="header">
             <div class="header-top">
-                <h1><i class="fas fa-microphone-lines"></i> <span data-i18n="appTitle">语音转写·会议版</span></h1>
+                <h1>
+                    <span class="header-icon" aria-hidden="true"><svg class="icon" aria-hidden="true"><use href="#i-mic"></use></svg></span>
+                    <span data-i18n="appTitle">语音转写·会议版</span>
+                </h1>
                 <div class="header-actions">
-                    <span class="online-indicator" id="onlineStatus">在线</span>
-                    <button class="icon-btn" id="themeToggle" title="切换主题">🌙</button>
+                    <span class="online-indicator" id="onlineStatus" role="status">在线</span>
+                    <button type="button" class="icon-btn" id="installBtn" hidden data-i18n-attr="title:installApp,aria-label:installApp" title="安装应用" aria-label="安装应用">
+                        <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
+                    </button>
+                    <button type="button" class="icon-btn" id="themeToggle" data-i18n-attr="title:themeToggle,aria-label:themeToggle" title="切换主题" aria-label="切换主题">🌙</button>
                 </div>
             </div>
-            <div class="lang-selector" id="langSelector">
-                <button class="lang-option" data-lang="auto">🌐 自动</button>
-                <button class="lang-option active" data-lang="zh-CN">🇨 中文</button>
-                <button class="lang-option" data-lang="en-US">🇬🇧 英文</button>
+            <div class="lang-selector" id="langSelector" role="group" data-i18n-attr="aria-label:modelSelect" aria-label="识别语言">
+                <button type="button" class="lang-option" data-lang="auto" aria-pressed="false">🌐 <span data-i18n="langAuto">自动</span></button>
+                <button type="button" class="lang-option active" data-lang="zh-CN" aria-pressed="true">🇨🇳 <span data-i18n="langZh">中文</span></button>
+                <button type="button" class="lang-option" data-lang="en-US" aria-pressed="false">🇺🇳 <span data-i18n="langEn">英文</span></button>
             </div>
-        </div>
+        </header>
 
-        <!-- Live transcript -->
-        <div class="live-card">
-            <div class="transcript-label"><i class="far fa-clock"></i> <span data-i18n="liveLabel">实时记录（带时间戳）</span></div>
-            <div id="segmentList" class="segment-list">
-                <div class="live-placeholder">点击开始，对着麦克风说话...</div>
+        <main>
+            <section class="live-card" aria-labelledby="liveHeading">
+                <div class="transcript-label" id="liveHeading">
+                    <svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg>
+                    <span data-i18n="liveLabel">实时记录（带时间戳）</span>
+                </div>
+                <div id="segmentList" class="segment-list" role="log" aria-live="polite" aria-relevant="additions">
+                    <div class="live-placeholder">点击开始，对着麦克风说话…</div>
+                </div>
+                <div class="audio-meter" id="audioMeter" aria-hidden="true"></div>
+                <div class="status-badge" id="statusBadge" role="status">
+                    <svg class="icon icon-dot" aria-hidden="true"><use href="#i-dot"></use></svg> <span data-i18n="statusIdle">空闲</span>
+                </div>
+            </section>
+
+            <div class="control-panel" role="group" aria-label="录音控制">
+                <button type="button" class="ctrl-btn primary" id="startBtn">
+                    <svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg> <span data-i18n="btnStart">开始</span>
+                </button>
+                <button type="button" class="ctrl-btn" id="pauseBtn" disabled aria-label="暂停">
+                    <svg class="icon" aria-hidden="true"><use href="#i-pause"></use></svg>
+                </button>
+                <button type="button" class="ctrl-btn danger" id="stopBtn" disabled>
+                    <svg class="icon" aria-hidden="true"><use href="#i-stop"></use></svg> <span data-i18n="btnStop">停止</span>
+                </button>
             </div>
-            <div class="audio-meter" id="audioMeter"></div>
-            <div class="status-badge" id="statusBadge"><i class="fas fa-circle"></i> <span data-i18n="statusIdle">空闲</span></div>
-        </div>
 
-        <!-- Controls -->
-        <div class="control-panel">
-            <button class="ctrl-btn primary" id="startBtn"><i class="fas fa-play"></i> <span data-i18n="btnStart">开始</span></button>
-            <button class="ctrl-btn" id="pauseBtn" disabled><i class="fas fa-pause"></i></button>
-            <button class="ctrl-btn danger" id="stopBtn" disabled><i class="fas fa-stop"></i> <span data-i18n="btnStop">停止</span></button>
-        </div>
-
-        <!-- Model selector -->
-        <div class="mode-switch" id="modeSwitch">
-            <button class="mode-option active" data-mode="local">🏠 <span data-i18n="modeLocal">本地</span></button>
-            <button class="mode-option" data-mode="cloud">☁️ <span data-i18n="modeCloud">云端</span></button>
-        </div>
-        <div class="api-key-section hidden" id="apiKeySection">
-            <select id="providerSelect" class="api-key-input">
-                <option value="mimo">MiMo</option>
-                <option value="siliconflow">硅基流动 SiliconFlow</option>
-                <option value="custom">自定义 Custom</option>
-            </select>
-            <input type="password" id="apiKeyInput" class="api-key-input" placeholder="sk-xxxxx (API Key)">
-            <input type="text" id="apiBaseInput" class="api-key-input" placeholder="API 地址 (Base URL)">
-            <input type="text" id="modelNameInput" class="api-key-input" placeholder="模型名称">
-            <div class="api-type-row hidden" id="apiTypeRow">
-                <label for="apiTypeSelect">接口类型</label>
-                <select id="apiTypeSelect" class="api-key-input">
-                    <option value="transcriptions">OpenAI /audio/transcriptions</option>
-                    <option value="chat">chat/completions (音频)</option>
-                </select>
+            <div class="mode-switch" id="modeSwitch" role="group" aria-label="转写模式">
+                <button type="button" class="mode-option active" data-mode="local" aria-pressed="true">
+                    🏠 <span data-i18n="modeLocal">本地</span>
+                </button>
+                <button type="button" class="mode-option" data-mode="cloud" aria-pressed="false">
+                    ☁️ <span data-i18n="modeCloud">云端</span>
+                </button>
             </div>
-            <button class="api-key-save-btn" id="saveApiKeyBtn">保存</button>
-        </div>
 
-        <div class="model-selector" id="modelSelector">
-            <button class="model-option active" data-model="Xenova/whisper-tiny">Tiny</button>
-            <button class="model-option" data-model="Xenova/whisper-base">Base</button>
-            <button class="model-option" data-model="Xenova/whisper-small">Small</button>
-            <button class="model-option" data-model="Xenova/whisper-large-v3-turbo">Turbo</button>
-            <button class="model-option" data-model="mimo-v2.5-asr">MiMo ☁️</button>
-            <button class="model-option" data-model="FunAudioLLM/SenseVoiceSmall">硅基 ☁️</button>
-            <button class="model-option" data-model="custom">自定义 ☁️</button>
-        </div>
-        <div class="model-status" id="modelStatus">⚡ <span data-i18n="modelLoading">模型加载中</span>...</div>
+            <section class="api-key-section hidden" id="apiKeySection" aria-label="云端配置">
+                <select id="providerSelect" class="api-key-input" data-i18n-attr="aria-label:provider" aria-label="服务商"></select>
+                <input type="password" id="apiKeyInput" class="api-key-input" placeholder="sk-xxxxx"
+                       autocomplete="off" spellcheck="false"
+                       data-i18n-attr="aria-label:apiKey" aria-label="API Key">
+                <input type="text" id="apiBaseInput" class="api-key-input" placeholder="Base URL"
+                       autocomplete="off" spellcheck="false"
+                       data-i18n-attr="aria-label:apiBase" aria-label="接口地址">
+                <input type="text" id="apiModelInput" class="api-key-input" placeholder="模型名称"
+                       autocomplete="off" spellcheck="false"
+                       data-i18n-attr="aria-label:apiModel" aria-label="模型名称">
+                <div class="api-type-row hidden" id="apiTypeRow">
+                    <label for="apiTypeSelect" data-i18n="apiType">接口类型</label>
+                    <select id="apiTypeSelect" class="api-key-input">
+                        <option value="transcriptions" data-i18n="apiTypeTranscriptions">OpenAI /audio/transcriptions</option>
+                        <option value="chat" data-i18n="apiTypeChat">chat/completions（音频）</option>
+                    </select>
+                </div>
+                <button type="button" class="api-key-save-btn" id="saveApiKeyBtn" data-i18n="btnSave">保存</button>
+            </section>
 
-        <!-- Upload -->
-        <div class="upload-area" id="uploadArea">
-            <i class="fas fa-cloud-upload-alt"></i>
-            <p data-i18n="uploadHint">点击或拖拽上传音频文件</p>
-            <p class="small" data-i18n="uploadFormats">支持 mp3 / wav / m4a / webm / ogg</p>
-            <div id="progressContainer" class="progress-bar"><div id="progressFill" class="progress-fill"></div></div>
-            <input type="file" id="fileInput" accept="audio/*,.webm,.mp3,.wav,.m4a,.ogg,.flac">
-            <div class="cache-control"><a id="clearCacheBtn" data-i18n="clearCache">❌ 清除缓存并重试</a></div>
-        </div>
+            <section class="local-model-section" id="localModelSection" aria-label="本地模型">
+                <div class="model-selector" id="modelSelector"></div>
+            </section>
 
-        <!-- Keyboard shortcuts -->
-        <div class="shortcut-bar">
-            <span>Space 开始/停止</span>
-            <span>Ctrl+E 导出</span>
-            <span>Ctrl+F 搜索</span>
-            <span>Ctrl+T 主题</span>
-        </div>
+            <div class="model-status" id="modelStatus" role="status">⚡ <span data-i18n="modelLoading">模型加载中</span>...</div>
 
-        <!-- History -->
-        <div class="history-section">
-            <div class="history-header">
-                <h2><i class="far fa-save"></i> <span data-i18n="historyTitle">历史记录</span></h2>
+            <div class="upload-area" id="uploadArea" role="button" tabindex="0"
+                 data-i18n-attr="aria-label:uploadHint" aria-label="点击或拖拽上传音频文件">
+                <svg class="icon icon-lg" aria-hidden="true"><use href="#i-upload"></use></svg>
+                <p data-i18n="uploadHint">点击或拖拽上传音频文件</p>
+                <p class="small" data-i18n="uploadFormats">支持 mp3 / wav / m4a / webm / ogg / flac</p>
+                <div id="uploadProgress" class="progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100">
+                    <div id="uploadProgressFill" class="progress-fill"></div>
+                </div>
+                <input type="file" id="fileInput" accept="audio/*,.webm,.mp3,.wav,.m4a,.ogg,.flac,.opus,.aac">
+                <div class="cache-control">
+                    <button type="button" id="clearCacheBtn" class="link-btn" data-i18n="clearCache">清除缓存并重试</button>
+                </div>
             </div>
-            <div class="history-toolbar">
-                <input type="text" class="search-input" id="searchInput" placeholder="搜索转写内容...">
-                <button class="toolbar-btn" id="exportAllBtn"><i class="fas fa-download"></i> 全部导出</button>
-            </div>
-            <div class="history-list" id="historyList"></div>
-            <div class="history-empty" id="historyEmpty">暂无转写记录</div>
-            <div class="history-pagination" id="historyPagination"></div>
-        </div>
 
+            <div class="shortcut-bar" aria-hidden="true">
+                <span data-i18n="shortcutStart">Space 开始/停止</span>
+                <span data-i18n="shortcutExport">Ctrl+E 导出</span>
+                <span data-i18n="shortcutSearch">Ctrl+F 搜索</span>
+                <span data-i18n="shortcutTheme">Ctrl+T 主题</span>
+            </div>
+
+            <section class="history-section" aria-labelledby="historyHeading">
+                <div class="history-header">
+                    <h2 id="historyHeading">
+                        <svg class="icon" aria-hidden="true"><use href="#i-save"></use></svg>
+                        <span data-i18n="historyTitle">历史记录</span>
+                        <span class="history-count" id="historyCount"></span>
+                    </h2>
+                </div>
+                <div class="history-toolbar">
+                    <input type="search" class="search-input" id="searchInput"
+                           placeholder="搜索转写内容…"
+                           data-i18n-attr="aria-label:searchPlaceholder,placeholder:searchPlaceholder"
+                           aria-label="搜索转写内容" autocomplete="off">
+                    <button type="button" class="toolbar-btn" id="exportAllBtn">
+                        <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg> <span data-i18n="exportAll">全部导出</span>
+                    </button>
+                    <button type="button" class="toolbar-btn" id="deleteAllBtn">
+                        <svg class="icon" aria-hidden="true"><use href="#i-trash"></use></svg> <span data-i18n="deleteAll">删除</span>
+                    </button>
+                </div>
+                <div class="history-list" id="historyList"></div>
+                <div class="history-empty" id="historyEmpty">暂无转写记录</div>
+                <div class="history-pagination" id="historyPagination"></div>
+                <p class="storage-usage" id="storageUsage"></p>
+            </section>
+        </main>
     </div>
 
     <div id="toast"></div>
 
-    <div id="downloadModal" class="modal-overlay hidden">
-      <div class="modal-dialog">
-        <div class="modal-header" id="downloadModalHeader">⚠️ 下载模型</div>
-        <div class="modal-body" id="downloadModalBody"></div>
-        <div class="modal-progress-area hidden" id="downloadProgressArea">
-          <div class="progress-bar modal-progress-bar">
-            <div class="progress-fill" id="downloadProgressFill"></div>
-          </div>
-          <div class="progress-text" id="downloadProgressText">准备中...</div>
+    <div id="appModal" class="modal-overlay hidden" role="dialog" aria-modal="true"
+         aria-labelledby="appModalHeader" aria-hidden="true">
+        <div class="modal-dialog">
+            <div class="modal-header" id="appModalHeader"></div>
+            <div class="modal-body" id="appModalBody"></div>
+            <div class="modal-footer" id="appModalFooter">
+                <button type="button" class="ctrl-btn" id="appModalCancel">取消</button>
+                <button type="button" class="ctrl-btn primary" id="appModalConfirm">确定</button>
+            </div>
         </div>
-        <div class="modal-footer" id="downloadModalFooter">
-          <button class="ctrl-btn" id="downloadCancelBtn">取消</button>
-          <button class="ctrl-btn primary" id="downloadConfirmBtn">继续下载</button>
-        </div>
-      </div>
     </div>
+
+    <div id="downloadModal" class="modal-overlay hidden" role="dialog" aria-modal="true"
+         aria-labelledby="downloadModalHeader" aria-hidden="true">
+        <div class="modal-dialog">
+            <div class="modal-header" id="downloadModalHeader" data-i18n="modelDownloadTitle">下载模型</div>
+            <div class="modal-body" id="downloadModalBody"></div>
+            <div class="modal-progress-area" id="downloadProgressArea">
+                <div class="progress-bar modal-progress-bar">
+                    <div class="progress-fill" id="downloadProgressFill"></div>
+                </div>
+                <div class="progress-text" id="downloadProgressText">准备中…</div>
+            </div>
+        </div>
+    </div>
+
+    <noscript>
+        <p style="padding:24px;text-align:center">此应用需要启用 JavaScript 才能运行。</p>
+    </noscript>
 
     <script type="module" src="./js/app.js"></script>
 
-    <script>
-      if ('serviceWorker' in navigator) {
-        navigator.serviceWorker.register('./sw.js').then(reg => {
-          console.log('Service Worker registered, scope:', reg.scope);
-        }).catch(err => {
-          console.error('Service Worker registration failed:', err);
-        });
-      }
-    </script>
+    <svg xmlns="http://www.w3.org/2000/svg" class="icon-sprite" aria-hidden="true" focusable="false">
+        <defs>
+            <symbol id="i-mic" viewBox="0 0 24 24">
+                <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/>
+                <path d="M19 11v1a7 7 0 0 1-14 0v-1"/><path d="M12 19v3"/><path d="M8 22h8"/>
+            </symbol>
+            <symbol id="i-clock" viewBox="0 0 24 24">
+                <circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>
+            </symbol>
+            <symbol id="i-play" viewBox="0 0 24 24">
+                <path d="M7 4.5v15l13-7.5z" fill="currentColor" stroke="none"/>
+            </symbol>
+            <symbol id="i-pause" viewBox="0 0 24 24">
+                <rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/>
+                <rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/>
+            </symbol>
+            <symbol id="i-stop" viewBox="0 0 24 24">
+                <rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor" stroke="none"/>
+            </symbol>
+            <symbol id="i-download" viewBox="0 0 24 24">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5"/><path d="M12 15V3"/>
+            </symbol>
+            <symbol id="i-upload" viewBox="0 0 24 24">
+                <path d="M16 16l-4-4-4 4"/><path d="M12 12v9"/>
+                <path d="M20.4 18.4A5 5 0 0 0 18 9h-1.3A8 8 0 1 0 3 16.3"/>
+            </symbol>
+            <symbol id="i-save" viewBox="0 0 24 24">
+                <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/>
+                <path d="M17 21v-8H7v8"/><path d="M7 3v5h8"/>
+            </symbol>
+            <symbol id="i-trash" viewBox="0 0 24 24">
+                <path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/>
+                <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
+            </symbol>
+            <symbol id="i-pen" viewBox="0 0 24 24">
+                <path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>
+            </symbol>
+            <symbol id="i-cc" viewBox="0 0 24 24">
+                <rect x="2" y="5" width="20" height="14" rx="2"/><path d="M10 10.5a2.5 2.5 0 1 0 0 3"/>
+                <path d="M17 10.5a2.5 2.5 0 1 0 0 3"/>
+            </symbol>
+            <symbol id="i-video" viewBox="0 0 24 24">
+                <rect x="2" y="5" width="13" height="14" rx="2"/><path d="M15 10l7-3.5v11L15 14z"/>
+            </symbol>
+            <symbol id="i-file" viewBox="0 0 24 24">
+                <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>
+            </symbol>
+            <symbol id="i-code" viewBox="0 0 24 24">
+                <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>
+                <path d="M10 12.5L8 15l2 2.5"/><path d="M14 12.5L16 15l-2 2.5"/>
+            </symbol>
+            <symbol id="i-dot" viewBox="0 0 24 24">
+                <circle cx="12" cy="12" r="5" fill="currentColor" stroke="none"/>
+            </symbol>
+        </defs>
+    </svg>
 </body>
 </html>

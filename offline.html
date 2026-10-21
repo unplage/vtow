@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <title>离线 · 语音转写</title>
+    <meta name="theme-color" content="#4f46e5">
+    <link rel="icon" href="./icons/favicon-32.png" type="image/png" sizes="32x32">
+    <link rel="stylesheet" href="./css/style.css">
+    <style>
+        .offline-page {
+            min-height: 100dvh;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            text-align: center;
+            gap: 14px;
+            padding: 32px;
+        }
+        .offline-page .icon {
+            width: 56px;
+            height: 56px;
+            color: var(--primary);
+            stroke-width: 1.4;
+        }
+        .offline-page h1 {
+            font-size: 1.35rem;
+        }
+        .offline-page p {
+            color: var(--text-secondary);
+            max-width: 30rem;
+            font-size: 0.92rem;
+        }
+        .offline-actions {
+            display: flex;
+            gap: 10px;
+            margin-top: 6px;
+        }
+        .offline-actions .ctrl-btn {
+            flex: 0 0 auto;
+            min-width: 120px;
+        }
+    </style>
+</head>
+<body>
+    <div class="offline-page">
+        <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
+            <path d="M1 1l22 22"/><path d="M16.72 11.06A10.94 10.94 0 0 1 19 12.55"/>
+            <path d="M5 12.55a10.94 10.94 0 0 1 5.17-2.39"/><path d="M10.71 5.05A16 16 0 0 1 22.58 9"/>
+            <path d="M1.42 9a15.91 15.91 0 0 1 4.7-2.88"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/>
+            <line x1="12" y1="20" x2="12.01" y2="20"/>
+        </svg>
+        <h1>当前处于离线状态</h1>
+        <p>网络连接不可用。已缓存的转写记录仍可查看和导出，恢复网络后即可继续实时转写。</p>
+        <div class="offline-actions">
+            <button type="button" class="ctrl-btn primary" onclick="location.reload()">重新加载</button>
+            <a class="ctrl-btn" href="./index.html">返回应用</a>
+        </div>
+    </div>
+
+    <svg xmlns="http://www.w3.org/2000/svg" class="icon-sprite" aria-hidden="true">
+        <defs>
+            <symbol id="i-mic" viewBox="0 0 24 24">
+                <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/>
+                <path d="M19 11v1a7 7 0 0 1-14 0v-1"/><path d="M12 19v3"/><path d="M8 22h8"/>
+            </symbol>
+        </defs>
+    </svg>
+</body>
+</html>

@@ -5,7 +5,7 @@
 ## 关键文件
 
 - `index.html` — 应用外壳（模板 + 内联 SVG 图标 sprite）
-- `sw.js` — Service Worker（navigation network-first / 静态资源 stale-while-revalidate / `vendor/` cache-first）
+- `sw.js` — Service Worker（navigation network-first / 静态资源 stale-while-revalidate / `vendor/` cache-first；所有相对 URL 以 `self.registration.scope` 解析）
 - `offline.html` — 离线兜底页
 - `clear.html` — 独立的 PWA 缓存/数据库清理工具
 - `manifest.json` — PWA 清单（相对 `start_url`/`scope`，any + maskable + monochrome 图标，share_target / file_handlers / shortcuts）
@@ -49,9 +49,11 @@ index.html
 - **ONNX Runtime WASM 路径**：打包产物把 CDN 默认值改写为 `globalThis.__VTW_WASM_PATHS__`，`js/worker.js` 必须在 import 引擎**之前**设置它。
 - **分块不能重叠**：`splitAudioChunks` 的重叠会产生重复文本。
 - **实时转写用 AudioWorklet PCM，不要回退到解码整段 WebM** —— 那会让复杂度变成 O(n²)。
-- **模型权重缓存有两套**：`transformers-cache`（Cache API，Transformers.js 自管）+ `vtw-model-cache`（IndexedDB，支持断点续传）。Worker 的 fetch 补丁只拦截 `huggingface.co`，同源本地 `.onnx` 不重复存储。
+- **模型权重只有一套持久缓存**：`vtw-model-cache`（IndexedDB，4 MB 分块，支持 Range 断点续传）。Worker 的 fetch 补丁同时拦截 Hugging Face 与同源 `/models/`；Transformers.js 自带的 `transformers-cache` 已通过 `env.useBrowserCache=false` 关闭，避免双份占用。
 - **Service Worker 缓存名带作用域**：`pwa-cache::<scope>::<version>`，清理时只删本作用域的缓存，不要影响同域其他 PWA。
-- **改动了静态资源后**：`sw.js` 的 `VERSION` 需要递增，否则用户拿到旧壳 + 新 JS。
+- **持久化存储**：启动时调用 `navigator.storage.persist()`；否则大模型仍可能被浏览器回收。
+- **PCM 重采样必须跨 `process()` 保持相位**：`pcm-worklet.js` 的 `inIndex`/`nextOut` 是绝对位置，不能每个音频块从 0 重新开始，否则只有第一块有声音。
+- **改动了静态资源后**：同时递增 `js/config.js` 的 `APP_VERSION` 与 `sw.js` 的 `VERSION`，否则用户拿到旧壳 + 新 JS。
 
 ## 数据存储
 
@@ -59,9 +61,11 @@ index.html
 |------|------|
 | IndexedDB `vtow-db` / `recordings` | 转写元数据、分段、时间戳 |
 | IndexedDB `vtow-db` / `audioBlobs` | 录音音频（与元数据分表，避免列表渲染时加载大对象） |
-| IndexedDB `vtw-model-cache` | 远程模型文件的断点续传缓存 |
-| Cache API `transformers-cache` | Transformers.js 自管的模型缓存 |
+| IndexedDB `vtw-model-cache` | 远程与同源 `/models/` 模型文件的分块断点续传缓存 |
+| Cache API `transformers-cache` | 仅旧版本遗留；当前版本不再写入，清理工具会删除 |
 | Cache API `pwa-cache::<scope>::<version>` | 应用外壳与 `vendor/` 资源 |
 | localStorage `vtw-*` | 语言、主题、模式、服务商与 API 配置 |
 
 旧版数据库 `VoiceTranscriptDB_v2` 的数据在首次启动时自动迁移到新结构。
+
+`clear.html` 按当前应用的 scope 精确清理；模型缓存清理会同时删除随应用分发的 Tiny/Base 缓存，之后需联网重新缓存。

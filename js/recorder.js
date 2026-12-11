@@ -37,7 +37,12 @@ export class Recorder {
   }
 
   get supported() {
-    return !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.AudioContext);
+    return !!(
+      navigator.mediaDevices &&
+      navigator.mediaDevices.getUserMedia &&
+      window.AudioContext &&
+      window.MediaRecorder
+    );
   }
 
   async start() {
@@ -111,7 +116,13 @@ export class Recorder {
     }
 
     // Compressed copy for storage / playback.
-    this._startMediaRecorder();
+    try {
+      this._startMediaRecorder();
+    } catch (err) {
+      console.error('MediaRecorder failed:', err);
+      this._cleanup();
+      throw new Error('recorder-failed');
+    }
 
     this.isRecording = true;
     this.isPaused = false;

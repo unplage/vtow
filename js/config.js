@@ -3,7 +3,7 @@
  * and runtime constants. Single source of truth for the whole app.
  */
 
-export const APP_VERSION = '2.0.0';
+export const APP_VERSION = '2.1.0';
 
 /** localStorage keys (namespaced, stable across releases). */
 export const STORAGE_KEYS = {
@@ -32,16 +32,24 @@ export const DB = {
 export const AUDIO = {
   /** Sample rate Whisper expects. */
   sampleRate: 16000,
-  /** Live transcription window (seconds). */
-  liveChunkSec: 8,
-  /** Minimum RMS below which a live window is treated as silence. */
-  silenceRms: 0.005,
+  /** Longest live window. Shorter windows are cut at natural pauses. */
+  liveChunkSec: 15,
+  /** Shortest live window considered for a pause-based cut. */
+  liveMinChunkSec: 3,
+  /** Trailing audio inspected for a pause, in seconds. */
+  livePauseSec: 0.5,
+  /** RMS below which a whole live window is treated as silence. */
+  silenceRms: 0.004,
+  /** RMS below which the trailing window counts as a pause. */
+  liveSilenceRms: 0.004,
   /** File upload chunk length (seconds). Whisper's receptive field is 30s. */
   fileChunkSec: 30,
   /** Max accepted upload size. */
   maxUploadBytes: 200 * 1024 * 1024,
   /** Cloud providers cap a single request body at 10 MB. */
   maxCloudBytes: 10 * 1024 * 1024,
+  /** Refuse to decode absurdly long files (seconds). */
+  maxDurationSec: 4 * 60 * 60,
 };
 
 /** Local Whisper models. `local: true` means the weights ship with the app and

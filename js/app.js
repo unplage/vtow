@@ -20,12 +20,14 @@ import {
   loadModel,
   transcribe,
   isReady,
+  getReadyModel,
   abortTranscription,
+  abortModelLoad,
   on,
   checkModelCache,
   clearModelCache,
 } from './transcription.js';
-import { addRecording, initStorage, getStorageEstimate, clearAllData } from './storage.js';
+import { addRecording, initStorage, getStorageEstimate } from './storage.js';
 import { initHistory, refreshHistory, exportAll, stopAllAudio } from './history.js';
 import {
   initTheme,
@@ -45,7 +47,7 @@ import {
   promptInstall,
   applyUpdate,
   handleLaunchParams,
-  consumeSharedFile,
+  consumeSharedPayload,
   watchLaunchQueue,
   isStandalone,
 } from './pwa.js';
@@ -54,10 +56,20 @@ const $ = (id) => document.getElementById(id);
 
 const recorder = new Recorder();
 
+function storedModelId() {
+  const id = localStorage.getItem(STORAGE_KEYS.model);
+  return MODELS.some((m) => m.id === id) ? id : DEFAULT_LOCAL_MODEL;
+}
+
+function storedProviderId() {
+  const id = localStorage.getItem(STORAGE_KEYS.provider);
+  return PROVIDERS.some((p) => p.id === id) ? id : DEFAULT_PROVIDER;
+}
+
 const state = {
   mode: localStorage.getItem(STORAGE_KEYS.mode) === 'cloud' ? 'cloud' : 'local',
-  provider: localStorage.getItem(STORAGE_KEYS.provider) || DEFAULT_PROVIDER,
-  localModel: localStorage.getItem(STORAGE_KEYS.model) || DEFAULT_LOCAL_MODEL,
+  provider: storedProviderId(),
+  localModel: storedModelId(),
   contentLang: getContentLang(),
   recording: false,
   paused: false,
@@ -72,6 +84,11 @@ const state = {
   timerHandle: null,
   flushHandle: null,
   saving: false,
+  starting: false,
+  uploading: false,
+  modelLoading: false,
+  modelFailed: false,
+  modelLoadPromise: null,
 };
 
 /* ------------------------------------------------------------------ */
@@ -149,19 +166,22 @@ function setModelStatus(kind, detail) {
 
   const model = getModel(state.localModel);
   const note = model.local ? '' : ` (${t('modelRemote')} ${model.size})`;
+  const ready = isReady() && getReadyModel() === state.localModel;
+  const loading = kind === 'loading' || state.modelLoading;
+  const failed = kind === 'error' || state.modelFailed;
 
-  if (kind === 'loading') {
+  if (loading) {
     const pct = typeof detail === 'number' ? ` ${detail}%` : '';
     el.textContent = `⏳ ${t('modelLoading')}${pct}...${note}`;
     el.className = 'model-status model-loading';
-  } else if (kind === 'ready') {
-    el.textContent = `✅ ${t('modelReady')}${note}`;
-    el.className = 'model-status model-ready';
-  } else if (kind === 'error') {
+  } else if (failed) {
     el.textContent = `❌ ${t('modelLoadFailed')}${detail ? `: ${detail}` : ''}`;
     el.className = 'model-status model-error';
+  } else if (ready || kind === 'ready') {
+    el.textContent = `✅ ${t('modelReady')}${note}`;
+    el.className = 'model-status model-ready';
   } else {
-    el.textContent = `⚡ ${t('statusLoading')}...${note}`;
+    el.textContent = `⚡ ${t('modelIdle')}${note}`;
     el.className = 'model-status model-loading';
   }
 }
@@ -192,7 +212,10 @@ function updateControlState() {
   const pauseBtn = $('pauseBtn');
   const meter = $('audioMeter');
 
-  if (startBtn) startBtn.disabled = state.recording;
+  if (startBtn) {
+    startBtn.disabled =
+      state.recording || state.starting || state.saving || state.uploading;
+  }
   if (stopBtn) stopBtn.disabled = !state.recording;
   if (pauseBtn) pauseBtn.disabled = !state.recording;
   if (pauseBtn) {
@@ -210,6 +233,7 @@ function updateOnlineStatus() {
   const online = navigator.onLine;
   el.textContent = online ? t('online') : t('offline');
   el.className = `online-indicator${online ? '' : ' offline'}`;
+  if (state.mode === 'cloud') setModelStatus();
 }
 
 /* ------------------------------------------------------------------ */
@@ -260,17 +284,6 @@ function updateAudioMeter(data) {
 /* Recording                                                           */
 /* ------------------------------------------------------------------ */
 
-function pendingBuffer() {
-  if (!state.pending.length) return new Float32Array(0);
-  const out = new Float32Array(state.pendingSamples);
-  let offset = 0;
-  state.pending.forEach((chunk) => {
-    out.set(chunk, offset);
-    offset += chunk.length;
-  });
-  return out;
-}
-
 function takePending(maxSamples) {
   if (!state.pending.length) return new Float32Array(0);
   const take = Math.min(maxSamples, state.pendingSamples);
@@ -300,20 +313,60 @@ function pushPending(chunk) {
   state.pendingSamples += chunk.length;
 }
 
+/** True when the trailing part of the pending buffer is quiet. */
+function trailingSilence(seconds) {
+  const needed = Math.round(seconds * AUDIO.sampleRate);
+  if (needed <= 0 || !state.pendingSamples) return false;
+  let sum = 0;
+  let count = 0;
+  for (let i = state.pending.length - 1; i >= 0 && count < needed; i -= 1) {
+    const chunk = state.pending[i];
+    const take = Math.min(chunk.length, needed - count);
+    for (let j = chunk.length - take; j < chunk.length; j += 1) {
+      sum += chunk[j] * chunk[j];
+      count += 1;
+    }
+  }
+  return count > 0 && Math.sqrt(sum / count) < AUDIO.liveSilenceRms;
+}
+
+/**
+ * Chooses the next window size. Windows end at a natural pause when one is
+ * detected, otherwise at the maximum length; this avoids both cutting words in
+ * half and waiting a fixed eight seconds for silent pauses.
+ */
+function nextWindowSize(final) {
+  const maxSamples = Math.round(AUDIO.liveChunkSec * AUDIO.sampleRate);
+  const minSamples = Math.round(AUDIO.liveMinChunkSec * AUDIO.sampleRate);
+  if (!state.pendingSamples) return 0;
+  if (state.pendingSamples >= maxSamples) return maxSamples;
+  if (
+    state.pendingSamples >= minSamples &&
+    trailingSilence(AUDIO.livePauseSec)
+  ) {
+    return Math.min(state.pendingSamples, maxSamples);
+  }
+  if (final) return Math.min(state.pendingSamples, maxSamples);
+  return 0;
+}
+
 /**
  * Transcribes one window of pending audio and appends the result to the
  * transcript. Serialised through a promise chain so windows stay ordered.
  */
 let transcribeChain = Promise.resolve();
+let windowQueued = false;
 
 function scheduleWindow(final = false) {
-  const windowSamples = Math.round(AUDIO.liveChunkSec * AUDIO.sampleRate);
-  if (!final && state.pendingSamples < windowSamples) return transcribeChain;
-  if (!state.pendingSamples) return transcribeChain;
+  if (windowQueued) return transcribeChain;
+  const minSamples = Math.round(AUDIO.liveMinChunkSec * AUDIO.sampleRate);
+  if (!final && state.pendingSamples < minSamples) return transcribeChain;
+  const windowSamples = nextWindowSize(final);
+  if (!windowSamples) return transcribeChain;
 
+  windowQueued = true;
   transcribeChain = transcribeChain
     .then(async () => {
-      if (state.transcribing) return;
       const buffer = takePending(windowSamples);
       if (!buffer.length) return;
 
@@ -356,17 +409,25 @@ function scheduleWindow(final = false) {
         if (state.recording) setStatusBadge(state.paused ? 'paused' : 'recording');
       }
     })
-    .catch((err) => console.error(err));
+    .catch((err) => console.error(err))
+    .finally(() => {
+      windowQueued = false;
+    });
 
   return transcribeChain;
 }
 
 async function startRecording() {
-  if (state.recording) return;
-
-  if (state.mode === 'local' && !isReady()) {
-    showToast(t('modelLoading'));
+  if (state.recording || state.starting) return;
+  if (state.uploading) {
+    showToast(t('uploadInProgress'));
     return;
+  }
+
+  if (state.mode === 'local' && !(isReady() && getReadyModel() === state.localModel)) {
+    showToast(t('modelLoading'));
+    const ok = await ensureModelReady();
+    if (!ok || state.recording) return;
   }
   if (state.mode === 'cloud' && !isCloudConfigured()) {
     showToast(t('cloudConfigRequired'));
@@ -377,6 +438,10 @@ async function startRecording() {
     return;
   }
 
+  if (state.starting || state.recording) return;
+  state.starting = true;
+  updateControlState();
+
   state.segments = [];
   state.renderedSegments = 0;
   state.timeline = 0;
@@ -384,6 +449,7 @@ async function startRecording() {
   state.pendingSamples = 0;
   state.transcribing = false;
   transcribeChain = Promise.resolve();
+  windowQueued = false;
   renderSegments();
 
   recorder.onAudio = (chunk) => {
@@ -414,8 +480,10 @@ async function startRecording() {
           ? t('genericError', { message: 'AudioWorklet unavailable' })
           : t('genericError', { message: err.message });
     showErrorToast(message);
-    updateControlState();
     setStatusBadge('idle');
+  } finally {
+    state.starting = false;
+    updateControlState();
   }
 }
 
@@ -429,14 +497,14 @@ async function stopRecording() {
 
   // Flush everything still buffered before tearing the recorder down.
   state.recording = false;
-  let guard = 0;
-  while (state.pendingSamples > 0 && guard++ < 120) {
+  while (state.pendingSamples > 0) {
     await scheduleWindow(true);
     await transcribeChain;
   }
 
   abortTranscription();
   recorder.stop();
+  state.paused = false;
   updateControlState();
   setStatusBadge('idle');
 }
@@ -477,6 +545,7 @@ async function saveSession(blob) {
     showErrorToast(t('liveSaveFailed', { message: err.message }));
   } finally {
     state.saving = false;
+    updateControlState();
   }
 }
 
@@ -504,6 +573,14 @@ function stopTimer() {
 /* ------------------------------------------------------------------ */
 
 async function handleFileUpload(file) {
+  if (state.recording) {
+    showToast(t('stopBeforeSwitch'));
+    return;
+  }
+  if (state.uploading) {
+    showToast(t('uploadInProgress'));
+    return;
+  }
   const validation = validateAudioFile(file);
   if (!validation.valid) {
     if (validation.error === 'too-large') {
@@ -514,14 +591,22 @@ async function handleFileUpload(file) {
     return;
   }
 
-  if (state.mode === 'local' && !isReady()) {
+  if (state.mode === 'local' && !(isReady() && getReadyModel() === state.localModel)) {
     showToast(t('modelLoading'));
-    return;
+    const ok = await ensureModelReady();
+    if (!ok) return;
   }
   if (state.mode === 'cloud' && !isCloudConfigured()) {
     showToast(t('cloudConfigRequired'));
     return;
   }
+
+  if (state.uploading) {
+    showToast(t('uploadInProgress'));
+    return;
+  }
+  state.uploading = true;
+  updateControlState();
 
   const statusEl = $('modelStatus');
   const progress = $('uploadProgress');
@@ -570,7 +655,11 @@ async function handleFileUpload(file) {
       fullText += `${result.text || ''} `;
     }
 
-    const blob = new Blob([await file.arrayBuffer()], { type: file.type || 'application/octet-stream' });
+    // A File is already a Blob: storing it directly avoids a third in-memory
+    // copy of the audio.
+    const blob = file instanceof Blob
+      ? file
+      : new Blob([file], { type: file.type || 'application/octet-stream' });
     await addRecording({
       audioBlob: blob,
       transcript: fullText.trim() || t('noSpeech'),
@@ -595,6 +684,8 @@ async function handleFileUpload(file) {
     showErrorToast(t('uploadFailed', { message: describeError(err) }));
     setProgress(0);
   } finally {
+    state.uploading = false;
+    updateControlState();
     setTimeout(() => {
       if (progress) progress.classList.remove('visible');
     }, 1500);
@@ -614,6 +705,15 @@ function describeError(err) {
       return t('transcribeTimeout');
     case 'audio-too-large':
       return t('cloudAudioTooLarge', { size: formatBytes(AUDIO.maxCloudBytes) });
+    case 'audio-too-long':
+      return t('audioTooLong', { hours: Math.round(AUDIO.maxDurationSec / 3600) });
+    case 'invalid-api-base':
+      return t('apiBaseInvalid');
+    case 'http-error':
+      return t('cloudError', {
+        status: err.status || '?',
+        message: err.detail || err.message,
+      });
     case 'network':
       return t('cloudNetworkError');
     case 'missing-api-key':
@@ -713,19 +813,113 @@ async function updateStorageUsage() {
 /* Model switching                                                     */
 /* ------------------------------------------------------------------ */
 
+/** Loads the selected model, deduplicating concurrent requests. */
+function requestModelLoad() {
+  if (state.mode !== 'local') return Promise.resolve(false);
+  if (state.modelLoadPromise) return state.modelLoadPromise;
+
+  state.modelLoading = true;
+  state.modelFailed = false;
+  setModelStatus('loading');
+
+  const promise = loadModel(state.localModel)
+    .then(() => {
+      state.modelLoading = false;
+      state.modelFailed = false;
+      setModelStatus('ready');
+      hideDownloadProgress();
+      return true;
+    })
+    .catch((err) => {
+      state.modelLoading = false;
+      if (err && (err.code === 'aborted' || err.code === 'superseded')) {
+        hideDownloadProgress();
+        setModelStatus();
+        return false;
+      }
+      state.modelFailed = true;
+      setModelStatus('error', describeError(err));
+      hideDownloadProgress();
+      showErrorToast(t('modelLoadFailed'));
+      return false;
+    })
+    .finally(() => {
+      if (state.modelLoadPromise === promise) state.modelLoadPromise = null;
+    });
+
+  state.modelLoadPromise = promise;
+  return promise;
+}
+
+/** Ensures the selected local model is ready, asking before a big download. */
+async function ensureModelReady() {
+  if (state.mode !== 'local') return true;
+  if (isReady() && getReadyModel() === state.localModel && !state.modelFailed) return true;
+
+  if (state.modelLoadPromise) {
+    await state.modelLoadPromise;
+    return isReady() && getReadyModel() === state.localModel && !state.modelFailed;
+  }
+
+  const model = getModel(state.localModel);
+  if (model.downloadable) {
+    const cached = await checkModelCache(model.id).catch(() => null);
+    if (!cached || !cached.complete) {
+      const proceed = await showDialog({
+        title: t('modelDownloadTitle'),
+        body: t('modelDownloadConfirm', { size: model.size }),
+        confirmLabel: t('modelDownloadTitle'),
+        cancelLabel: t('btnCancel'),
+      });
+      if (!proceed) return false;
+    }
+  }
+
+  return requestModelLoad();
+}
+
 async function selectLocalModel(modelId) {
-  if (modelId === state.localModel) return;
+  if (state.recording) {
+    showToast(t('stopBeforeSwitch'));
+    return;
+  }
+  if (state.uploading) {
+    showToast(t('uploadInProgress'));
+    return;
+  }
 
   const model = getModel(modelId);
-  if (model.downloadable) {
-    const proceed = await showDialog({
-      title: t('modelDownloadTitle'),
-      body: t('modelDownloadConfirm', { size: model.size }),
-      confirmLabel: t('modelDownloadTitle'),
-      cancelLabel: t('statusIdle'),
-    });
-    if (!proceed) return;
-    showDownloadProgress(0, 0, 0);
+  const sameModel = state.mode === 'local' && modelId === state.localModel;
+  const alreadyReady =
+    sameModel && isReady() && getReadyModel() === modelId && !state.modelFailed;
+
+  if (alreadyReady) {
+    updateLocalModelUI();
+    setModelStatus('ready');
+    return;
+  }
+
+  if (!sameModel && model.downloadable) {
+    const cached = await checkModelCache(modelId).catch(() => null);
+    if (!cached || !cached.complete) {
+      const proceed = await showDialog({
+        title: t('modelDownloadTitle'),
+        body: t('modelDownloadConfirm', { size: model.size }),
+        confirmLabel: t('modelDownloadTitle'),
+        cancelLabel: t('btnCancel'),
+      });
+      if (!proceed) return;
+    }
+  }
+
+  // Abort an in-flight load of a different model before switching.
+  if (state.modelLoadPromise && modelId !== state.localModel) {
+    abortModelLoad();
+    try {
+      await state.modelLoadPromise;
+    } catch {
+      /* the old load was cancelled */
+    }
   }
 
   state.localModel = modelId;
@@ -734,11 +928,18 @@ async function selectLocalModel(modelId) {
   localStorage.setItem(STORAGE_KEYS.mode, 'local');
   updateLocalModelUI();
   updateModeUI();
-  setModelStatus('loading');
-  loadModel(modelId);
+  requestModelLoad();
 }
 
 function selectProvider(providerId) {
+  if (state.recording) {
+    showToast(t('stopBeforeSwitch'));
+    return;
+  }
+  if (state.uploading) {
+    showToast(t('uploadInProgress'));
+    return;
+  }
   state.provider = providerId;
   localStorage.setItem(STORAGE_KEYS.provider, providerId);
   updateCloudConfigUI();
@@ -768,12 +969,31 @@ function bindEvents() {
     btn.addEventListener('click', () => {
       const mode = btn.dataset.mode;
       if (mode === state.mode) return;
+      if (state.recording) {
+        showToast(t('stopBeforeSwitch'));
+        return;
+      }
+      if (state.uploading) {
+        showToast(t('uploadInProgress'));
+        return;
+      }
       state.mode = mode;
       localStorage.setItem(STORAGE_KEYS.mode, mode);
       updateModeUI();
-      if (mode === 'local' && !isReady()) {
-        setModelStatus('loading');
-        loadModel(state.localModel);
+      if (mode === 'local' && !(isReady() && getReadyModel() === state.localModel)) {
+        const model = getModel(state.localModel);
+        if (model.local) {
+          requestModelLoad();
+        } else {
+          // Do not start a large download just from switching modes; remember
+          // that the model is ready if it is already cached.
+          setModelStatus();
+          checkModelCache(model.id)
+            .then((status) => {
+              if (status && status.complete) requestModelLoad();
+            })
+            .catch(() => {});
+        }
       }
       if (mode === 'cloud' && !isCloudConfigured()) {
         showToast(t('cloudConfigRequired'));
@@ -847,42 +1067,74 @@ function bindEvents() {
     });
   }
 
-  $('searchInput')?.addEventListener('input', () => {
-    // The history module owns the debounced search.
-  });
-
-  $('clearCacheBtn')?.addEventListener('click', async () => {
+  $('clearModelsBtn')?.addEventListener('click', async () => {
+    if (state.uploading) {
+      showToast(t('uploadInProgress'));
+      return;
+    }
     const ok = await showDialog({
-      title: t('clearCache'),
-      body: t('clearCacheConfirm'),
-      confirmLabel: t('clearCache'),
-      cancelLabel: t('statusIdle'),
+      title: t('clearModels'),
+      body: t('clearModelsConfirm'),
+      confirmLabel: t('clearModels'),
+      cancelLabel: t('btnCancel'),
       danger: true,
     });
     if (!ok) return;
     try {
-      clearModelCache(state.localModel);
-      await clearAllData();
+      if (state.modelLoadPromise) {
+        abortModelLoad();
+        try {
+          await state.modelLoadPromise;
+        } catch {
+          /* stopping the in-flight download first */
+        }
+      }
+      await clearModelCache(null, { all: true });
+      if ('caches' in window) {
+        try {
+          await caches.delete('transformers-cache');
+        } catch {
+          /* ignore */
+        }
+      }
+      showToast(t('modelsCleared'));
+      setModelStatus();
     } catch (err) {
-      console.warn('清除缓存时出错:', err);
+      showErrorToast(t('genericError', { message: err.message }));
     }
-    window.location.reload();
   });
 
-  $('exportAllBtn')?.addEventListener('click', () => exportAll('txt'));
+  $('downloadCancelBtn')?.addEventListener('click', () => {
+    abortModelLoad();
+    state.modelLoading = false;
+    state.modelFailed = false;
+    hideDownloadProgress();
+    setModelStatus();
+  });
 
   document.addEventListener('keydown', handleKeyboard);
 
   window.addEventListener('online', updateOnlineStatus);
   window.addEventListener('offline', updateOnlineStatus);
-  window.addEventListener('beforeunload', () => stopAllAudio());
+  window.addEventListener('beforeunload', (event) => {
+    stopAllAudio();
+    if (state.recording) {
+      event.preventDefault();
+      event.returnValue = '';
+    }
+  });
 }
 
 function handleKeyboard(event) {
-  const tag = event.target?.tagName;
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || event.target?.isContentEditable) {
+  if (event.defaultPrevented || event.repeat) return;
+  const target = event.target;
+  const tag = target?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
     return;
   }
+  // Never hijack Space while a dialog is open or a button/link has focus.
+  if (document.body.classList.contains('modal-open')) return;
+  if (target && target.closest && target.closest('button, a, [role="button"]')) return;
 
   if (event.code === 'Space' && !event.ctrlKey && !event.metaKey) {
     event.preventDefault();
@@ -962,6 +1214,9 @@ async function init() {
   onLangChange(() => {
     applyTranslations();
     updateLanguageUI();
+    setModelStatus();
+    updateOnlineStatus();
+    updateThemeButton();
     document.title = t('appTitle');
     refreshHistory();
   });
@@ -970,31 +1225,53 @@ async function init() {
   updateThemeButton();
   onThemeChange(updateThemeButton);
 
-  // Worker events.
-  on('model:loading', () => setModelStatus('loading'));
+  // Worker events. The load promise owns success/failure handling; these
+  // listeners only surface progress.
+  on('model:loading', () => {
+    if (state.modelLoading) setModelStatus('loading');
+  });
   on('model:progress', ({ loaded, total }) => {
+    if (!state.modelLoading) return;
     const pct = total > 0 ? Math.round((loaded / total) * 100) : 0;
     setModelStatus('loading', pct);
   });
   on('model:download-progress', ({ loaded, total }) => {
-    const pct = total > 0 ? Math.round((loaded / total) * 100) : 0;
+    if (!state.modelLoading) return;
+    // A cached file reports loaded === total straight away; no need to flash a
+    // download dialog for it.
+    if (total > 0 && loaded >= total) return;
+    const pct = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
     showDownloadProgress(pct, loaded, total);
   });
   on('model:loaded', () => {
-    hideDownloadProgress();
-    setModelStatus('ready');
+    if (state.modelLoading) hideDownloadProgress();
   });
-  on('model:error', ({ message }) => {
-    hideDownloadProgress();
+  on('model:error', ({ message, code }) => {
     console.error('Model load error:', message);
-    setModelStatus('error', describeError({ message }));
-    showErrorToast(t('modelLoadFailed'));
+    if (code === 'aborted') return;
+    hideDownloadProgress();
+    if (state.mode === 'local' && (code === 'worker-crash' || code === 'load-failed')) {
+      state.modelLoading = false;
+      state.modelFailed = true;
+      setModelStatus('error', message);
+    }
   });
 
-  // Local model.
+  // Local model. Small models load eagerly; downloadable models only when a
+  // complete cache already exists, so opening the app never starts a huge
+  // download without consent.
   if (state.mode === 'local') {
-    setModelStatus('loading');
-    loadModel(state.localModel);
+    const model = getModel(state.localModel);
+    if (model.local) {
+      requestModelLoad();
+    } else {
+      setModelStatus();
+      checkModelCache(model.id)
+        .then((status) => {
+          if (status && status.complete) requestModelLoad();
+        })
+        .catch(() => {});
+    }
   } else {
     setModelStatus();
   }
@@ -1020,19 +1297,36 @@ async function init() {
 
   const action = handleLaunchParams();
   if (action === 'record') {
-    setTimeout(() => startRecording(), 300);
+    // The model may still be loading; startRecording waits for it.
+    await startRecording();
   } else if (action === 'upload') {
-    setTimeout(() => $('fileInput')?.click(), 300);
+    // Keep this inside the launch gesture instead of deferring it.
+    $('fileInput')?.click();
   }
 
   // A file shared from another app, or opened through the file handler.
-  watchLaunchQueue(async (file) => {
-    if (file) await handleSharedFile(file);
+  watchLaunchQueue(async (file, targetURL) => {
+    if (file) {
+      await handleSharedFile(file);
+      return;
+    }
+    if (targetURL) {
+      try {
+        const url = new URL(targetURL, window.location.href);
+        const targetAction = url.searchParams.get('action');
+        if (targetAction === 'record') await startRecording();
+        else if (targetAction === 'upload') $('fileInput')?.click();
+      } catch {
+        /* ignore malformed launch URLs */
+      }
+    }
   });
   if (new URLSearchParams(window.location.search).get('share')) {
-    const shared = await consumeSharedFile();
-    if (shared) {
-      await handleSharedFile(shared);
+    const shared = await consumeSharedPayload();
+    if (shared && shared.blob) {
+      await handleSharedFile(shared.blob);
+    } else if (shared && shared.text) {
+      showToast(t('shareTextUnsupported'));
     } else {
       showErrorToast(t('uploadUnsupported'));
     }

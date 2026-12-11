@@ -3,412 +3,310 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>PWA 缓存清理工具</title>
+    <title>VtoW 数据清理工具</title>
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
         :root {
-            --primary: #667eea;
-            --secondary: #764ba2;
-            --success: #4CAF50;
-            --warning: #FF9800;
-            --error: #f44336;
+            --primary: #4f46e5;
+            --danger: #dc2626;
             --bg: #f5f7fa;
             --card: #ffffff;
-            --text: #333333;
-            --text-secondary: #666666;
+            --text: #1f2937;
+            --muted: #6b7280;
         }
         body {
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-            background: linear-gradient(135deg, var(--bg) 0%, #e4e8ec 100%);
+            background: var(--bg);
             min-height: 100vh;
             padding: 20px;
             color: var(--text);
         }
-        .container { max-width: 600px; margin: 0 auto; }
-        .header { text-align: center; padding: 40px 20px; }
-        .header h1 {
-            font-size: 28px;
-            margin-bottom: 10px;
-            background: linear-gradient(135deg, var(--primary), var(--secondary));
-            -webkit-background-clip: text;
-            -webkit-text-fill-color: transparent;
-        }
+        .container { max-width: 620px; margin: 0 auto; }
+        .header { text-align: center; padding: 32px 16px 24px; }
+        .header h1 { font-size: 26px; margin-bottom: 8px; color: var(--primary); }
+        .header p { color: var(--muted); font-size: 14px; }
         .card {
             background: var(--card);
             border-radius: 16px;
             padding: 24px;
-            margin-bottom: 20px;
+            margin-bottom: 18px;
             box-shadow: 0 4px 20px rgba(0,0,0,0.08);
         }
-        .path-display {
-            background: linear-gradient(135deg, #e3f2fd 0%, #f3e5f5 100%);
-            padding: 16px;
+        .path {
+            background: #eef2ff;
             border-radius: 12px;
+            padding: 14px;
             font-family: monospace;
-            font-size: 13px;
-            margin-bottom: 20px;
-        }
-        .path-display .label {
-            color: var(--text-secondary);
-            font-size: 11px;
-            text-transform: uppercase;
-            margin-bottom: 6px;
+            font-size: 12px;
+            color: var(--muted);
+            word-break: break-all;
+            margin-bottom: 18px;
         }
         .stats {
             display: grid;
-            grid-template-columns: repeat(3, 1fr);
-            gap: 12px;
-            margin-bottom: 20px;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 10px;
+            margin-bottom: 18px;
         }
-        .stat-item {
+        .stat {
             text-align: center;
-            padding: 16px 8px;
+            padding: 12px 6px;
             background: var(--bg);
-            border-radius: 12px;
+            border-radius: 10px;
         }
-        .stat-item .number { font-size: 24px; font-weight: 700; color: var(--primary); }
-        .log-container {
-            background: #1e1e1e;
+        .stat .number { font-size: 22px; font-weight: 700; color: var(--primary); }
+        .stat .label { font-size: 11px; color: var(--muted); margin-top: 4px; }
+        .btn {
+            width: 100%;
+            padding: 14px 20px;
+            border: none;
             border-radius: 12px;
-            padding: 16px;
-            max-height: 300px;
+            font-size: 15px;
+            font-weight: 600;
+            cursor: pointer;
+            margin-top: 10px;
+        }
+        .btn:disabled { opacity: 0.55; cursor: default; }
+        .btn-primary { background: var(--primary); color: #fff; }
+        .btn-danger { background: var(--danger); color: #fff; }
+        .btn-ghost { background: var(--bg); color: var(--text); }
+        .log {
+            background: #111827;
+            border-radius: 12px;
+            padding: 12px;
+            max-height: 260px;
             overflow-y: auto;
             font-family: monospace;
             font-size: 12px;
-            color: #fff;
-            margin-bottom: 20px;
+            color: #e5e7eb;
+            margin-top: 16px;
             display: none;
         }
-        .log-item { padding: 4px 0; border-bottom: 1px solid #333; display: flex; gap: 8px; }
-        .log-time { color: #666; min-width: 60px; }
-        .log-success { color: #4CAF50; }
-        .log-skip { color: #9E9E9E; }
-        .log-error { color: #f44336; }
-        .btn {
-            width: 100%;
-            padding: 16px 24px;
-            border: none;
-            border-radius: 12px;
-            font-size: 16px;
-            font-weight: 600;
-            cursor: pointer;
-        }
-        .btn-primary {
-            background: linear-gradient(135deg, var(--primary), var(--secondary));
-            color: white;
-        }
-        .btn-success { background: var(--success); color: white; display: none; }
+        .log div { padding: 3px 0; border-bottom: 1px solid #1f2937; }
+        .log .ok { color: #34d399; }
+        .log .warn { color: #fbbf24; }
+        .log .err { color: #f87171; }
+        .hint { color: var(--muted); font-size: 12px; margin-top: 10px; line-height: 1.6; }
     </style>
 </head>
 <body>
     <div class="container">
         <div class="header">
-            <h1>🧹 PWA 缓存清理工具</h1>
-            <p>只清理当前 PWA，不影响其他项目</p>
+            <h1>VtoW 数据清理工具</h1>
+            <p>只清理当前应用，不会影响同域下的其他 PWA</p>
         </div>
 
         <div class="card">
-            <div class="path-display">
-                <div class="label">当前 PWA</div>
-                <div id="pwaName" style="font-weight:600;color:var(--primary);">检测中...</div>
-                <div class="label" style="margin-top:8px;">匹配关键词</div>
-                <div id="keywords" style="font-size:11px;color:var(--text-secondary);">检测中...</div>
-            </div>
+            <div class="path" id="pathInfo">检测中…</div>
 
             <div class="stats">
-                <div class="stat-item">
-                    <div class="number" id="stat-sw">-</div>
-                    <div class="label">Service Worker</div>
-                </div>
-                <div class="stat-item">
-                    <div class="number" id="stat-cache">-</div>
-                    <div class="label">缓存</div>
-                </div>
-                <div class="stat-item">
-                    <div class="number" id="stat-storage">-</div>
-                    <div class="label">存储项</div>
-                </div>
+                <div class="stat"><div class="number" id="stat-sw">-</div><div class="label">Service Worker</div></div>
+                <div class="stat"><div class="number" id="stat-cache">-</div><div class="label">缓存</div></div>
+                <div class="stat"><div class="number" id="stat-db">-</div><div class="label">数据库</div></div>
+                <div class="stat"><div class="number" id="stat-storage">-</div><div class="label">本地设置</div></div>
             </div>
 
-            <div class="log-container" id="logContainer"></div>
+            <button class="btn btn-primary" id="modelsBtn">清除模型缓存（保留记录）</button>
+            <button class="btn btn-danger" id="allBtn">清除全部应用数据</button>
+            <button class="btn btn-ghost" id="backBtn" style="display:none">返回 VtoW</button>
 
-            <button class="btn btn-primary" id="clearBtn" onclick="startClear()">开始清理</button>
-            <button class="btn btn-success" id="backBtn" onclick="goBack()" style="display:none;">✓ 返回 PWA</button>
+            <p class="hint">
+                “清除模型缓存”会删除所有已缓存模型（含随应用分发的 Tiny / Base）
+                及旧版模型缓存，历史记录、录音和设置都会保留。<br>
+                “清除全部应用数据”还会删除转写历史、录音、本地设置并注销 Service Worker。
+            </p>
+
+            <div class="log" id="log"></div>
         </div>
     </div>
 
     <script>
-    // ==================== 配置区域 ====================
-    const CONFIG = {
-        // 可选：添加额外的匹配关键词,比如'voiceDB'
-        CUSTOM_KEYWORDS: ['vtow-db', 'vtw-model-cache', 'vtow-share', 'transformers-cache'],
-        // 是否显示跳过的项目（调试用）
-        SHOW_SKIPPED: true,
-        // 严格模式：false = 更激进的匹配（推荐）
-        STRICT_MODE: false
-    };
+    (function () {
+        'use strict';
 
-    // ==================== 核心代码 ====================
+        const BASE_PATH = location.pathname.replace(/[^/]+$/, '');
+        const SCOPE_KEY = BASE_PATH === '/' ? 'root' : BASE_PATH.replace(/^\/+|\/+$/g, '');
+        const PWA_CACHE_PREFIX = 'pwa-cache::' + SCOPE_KEY + '::';
+        const OWN_CACHES = new Set(['transformers-cache', 'vtow-share']);
+        const OWN_DBS = ['vtow-db', 'vtw-model-cache', 'VoiceTranscriptDB_v2'];
+        const STORAGE_PREFIX = 'vtw-';
 
-    // 自动提取 PWA 信息
-    const URL_INFO = new URL(location.href);
-    const CURRENT_PATH = URL_INFO.pathname;
-    const PATH_SEGMENTS = CURRENT_PATH.split('/').filter(s => s);
-    const PWA_NAME = PATH_SEGMENTS[0] || 'unknown';
-    const CURRENT_DIR = '/' + PATH_SEGMENTS.slice(0, -1).join('/') + '/';
-    const FULL_URL_PREFIX = URL_INFO.origin + CURRENT_DIR;  // https://unplage.github.io/kmword/
+        const $ = (id) => document.getElementById(id);
+        const logEl = $('log');
 
-    // 生成匹配关键词（关键修复：包含多种变体）
-    function generateKeywords(name) {
-        const keywords = [
-            name,                                    // kmword
-            name.toLowerCase(),                      // kmword
-            name.toUpperCase(),                      // KMWORD
-            name.replace(/-/g, ''),                  // kmword（去连字符）
-            name.replace(/_/g, ''),                  // kmword（去下划线）
-            name.replace(/-/g, '_'),                 // km_word
-            name.replace(/_/g, '-'),                 // km-word
-            URL_INFO.origin + CURRENT_DIR,           // https://unplage.github.io/kmword/
-            CURRENT_DIR,                             // /kmword/
-            CURRENT_DIR.slice(0, -1),                // /kmword（去末尾斜杠）
-        ];
-        
-        // 添加常见组合
-        const combinations = [
-            name + 'DB',
-            name + 'Cache',
-            name + 'Storage',
-            name + 'App',
-            name + '_cache',
-            name + '-cache',
-            'workbox-' + name,
-            'precache-' + name,
-        ];
-        
-        return [...new Set([...keywords, ...combinations, ...CONFIG.CUSTOM_KEYWORDS])];
-    }
-
-    const ALL_KEYWORDS = generateKeywords(PWA_NAME);
-
-    // 显示信息
-    document.getElementById('pwaName').textContent = PWA_NAME;
-    document.getElementById('keywords').textContent = ALL_KEYWORDS.slice(0, 5).join(', ') + '...';
-
-    function log(msg, type = 'info') {
-        const container = document.getElementById('logContainer');
-        container.style.display = 'block';
-        const div = document.createElement('div');
-        div.className = `log-item log-${type}`;
-        const time = new Date().toLocaleTimeString();
-        div.innerHTML = `<span class="log-time">${time}</span><span>${msg}</span>`;
-        container.appendChild(div);
-        container.scrollTop = container.scrollHeight;
-    }
-
-    // 核心匹配函数（关键修复）
-    function isMatch(text) {
-        if (!text) return false;
-        const lowerText = text.toLowerCase();
-        
-        // 检查所有关键词
-        for (const keyword of ALL_KEYWORDS) {
-            if (!keyword) continue;
-            if (lowerText.includes(keyword.toLowerCase())) {
-                return true;
-            }
+        function log(message, type) {
+            logEl.style.display = 'block';
+            const line = document.createElement('div');
+            if (type) line.className = type;
+            const time = new Date().toLocaleTimeString();
+            line.textContent = '[' + time + '] ' + message;
+            logEl.appendChild(line);
+            logEl.scrollTop = logEl.scrollHeight;
         }
-        
-        // 额外检查：是否包含当前路径（处理 workbox 完整 URL 格式）
-        if (lowerText.includes(URL_INFO.origin.toLowerCase() + CURRENT_DIR.toLowerCase())) {
-            return true;
-        }
-        
-        // 检查是否包含 PWA 名称（最基本匹配）
-        if (lowerText.includes(PWA_NAME.toLowerCase())) {
-            return true;
-        }
-        
-        return false;
-    }
 
-    async function startClear() {
-        const btn = document.getElementById('clearBtn');
-        btn.disabled = true;
-        btn.textContent = '清理中...';
-        
-        log(`开始清理: ${PWA_NAME}`, 'info');
-        log(`完整路径: ${FULL_URL_PREFIX}`, 'info');
-        
-        let clearedSW = 0, clearedCache = 0, clearedDB = 0, clearedStorage = 0;
-        
-        try {
-            // 1. Service Worker
-            log('检查 Service Worker...', 'info');
-            if ('serviceWorker' in navigator) {
-                const regs = await navigator.serviceWorker.getRegistrations();
-                log(`发现 ${regs.length} 个 SW`, 'info');
-                
-                for (const reg of regs) {
-                    const scope = reg.scope || '';
-                    // 匹配规则：作用域包含当前 PWA 路径
-                    const isThisPWA = 
-                        scope.includes(FULL_URL_PREFIX) ||
-                        scope.includes(CURRENT_DIR) ||
-                        scope.includes(PWA_NAME);
-                    
-                    if (isThisPWA) {
-                        await reg.unregister();
-                        log(`✓ 注销 SW: ${scope}`, 'success');
-                        clearedSW++;
-                    } else if (CONFIG.SHOW_SKIPPED) {
-                        log(`⊘ 跳过 SW: ${scope}`, 'skip');
-                    }
-                }
-            }
-            
-            // 2. Cache Storage（关键修复部分）
-            log('检查 Cache Storage...', 'info');
-            if ('caches' in window) {
-                const keys = await caches.keys();
-                log(`发现 ${keys.length} 个缓存`, 'info');
-                
-                for (const key of keys) {
-                    const isThisPWA = isMatch(key);
-                    
-                    if (isThisPWA) {
-                        await caches.delete(key);
-                        log(`✓ 删除缓存: ${key}`, 'success');
-                        clearedCache++;
-                    } else if (CONFIG.SHOW_SKIPPED) {
-                        log(`⊘ 跳过缓存: ${key}`, 'skip');
-                    }
-                }
-            }
-            
-            // 3. IndexedDB
-            log('检查 IndexedDB...', 'info');
-            try {
-                const dbs = await indexedDB.databases?.() || [];
-                log(`发现 ${dbs.length} 个数据库`, 'info');
-                
-                for (const db of dbs) {
-                    const dbName = db.name || '';
-                    const isThisPWA = isMatch(dbName);
-                    
-                    if (isThisPWA) {
-                        indexedDB.deleteDatabase(dbName);
-                        log(`✓ 删除数据库: ${dbName}`, 'success');
-                        clearedDB++;
-                    } else if (CONFIG.SHOW_SKIPPED) {
-                        log(`⊘ 跳过数据库: ${dbName || 'unnamed'}`, 'skip');
-                    }
-                }
-            } catch (e) {
-                // 尝试删除已知数据库
-                const knownDBs = [
-                    'vtow-db',
-                    'vtw-model-cache',
-                    'VoiceTranscriptDB_v2',
-                    PWA_NAME + 'DB',
-                    PWA_NAME
-                ];
-                for (const dbName of knownDBs) {
-                    try {
-                        indexedDB.deleteDatabase(dbName);
-                        log(`尝试删除: ${dbName}`, 'info');
-                    } catch (err) {}
-                }
-            }
-            
-            // 3b. Service Worker caches owned by this app
-            if ('caches' in window) {
-                const keys = await caches.keys();
-                for (const key of keys) {
-                    // 精确匹配本应用的缓存命名空间，避免误删同域下其他 PWA
-                    if (key.startsWith('pwa-cache::') && key.includes(`::${PWA_NAME}::`)) {
-                        await caches.delete(key);
-                        log(`✓ 删除缓存: ${key}`, 'success');
-                        clearedCache++;
-                    } else if (key === 'vtow-share' || key === 'transformers-cache') {
-                        await caches.delete(key);
-                        log(`✓ 删除缓存: ${key}`, 'success');
-                        clearedCache++;
-                    } else if (CONFIG.SHOW_SKIPPED) {
-                        log(`⊘ 跳过缓存: ${key}`, 'skip');
-                    }
-                }
-            }
+        function isOwnCache(key) {
+            return key.startsWith(PWA_CACHE_PREFIX) || OWN_CACHES.has(key);
+        }
 
-            // 4. localStorage
-            log('检查 localStorage...', 'info');
-            const keysToRemove = [];
-            for (let i = 0; i < localStorage.length; i++) {
-                const key = localStorage.key(i);
-                if (key && isMatch(key)) {
-                    keysToRemove.push(key);
+        function ownSwRegistrations(regs) {
+            return regs.filter((reg) => {
+                try {
+                    return new URL(reg.scope).pathname === BASE_PATH;
+                } catch {
+                    return false;
                 }
-            }
-            
-            keysToRemove.forEach(key => {
-                localStorage.removeItem(key);
-                log(`✓ 删除: ${key}`, 'success');
-                clearedStorage++;
             });
-            
-            // 5. sessionStorage
-            const ssCount = sessionStorage.length;
-            sessionStorage.clear();
-            if (ssCount > 0) {
-                log(`✓ 清理 sessionStorage: ${ssCount} 项`, 'success');
+        }
+
+        function ownDbNames(dbs) {
+            return dbs.filter((db) => OWN_DBS.includes(db.name));
+        }
+
+        function ownStorageKeys() {
+            const keys = [];
+            for (let i = 0; i < localStorage.length; i += 1) {
+                const key = localStorage.key(i);
+                if (key && key.startsWith(STORAGE_PREFIX)) keys.push(key);
             }
-            
-            // 完成
-            log(`========================`, 'info');
-            log(`完成: ${clearedSW} SW, ${clearedCache} 缓存, ${clearedDB} 数据库, ${clearedStorage} 存储`, 'success');
-            
-            btn.style.display = 'none';
-            document.getElementById('backBtn').style.display = 'block';
-            
-        } catch (err) {
-            log(`❌ 错误: ${err.message}`, 'error');
-            btn.disabled = false;
-            btn.textContent = '重试';
+            return keys;
         }
-    }
 
-    function goBack() {
-        location.href = CURRENT_DIR + 'index.html?_=' + Date.now();
-    }
+        function deleteDatabase(name) {
+            return new Promise((resolve) => {
+                let req;
+                try {
+                    req = indexedDB.deleteDatabase(name);
+                } catch {
+                    resolve(false);
+                    return;
+                }
+                let settled = false;
+                const finish = (ok) => {
+                    if (settled) return;
+                    settled = true;
+                    resolve(ok);
+                };
+                req.onsuccess = () => finish(true);
+                req.onerror = () => finish(false);
+                req.onblocked = () => {
+                    log('数据库 ' + name + ' 被其他标签页占用，请关闭其他 VtoW 页面', 'warn');
+                    finish(false);
+                    setTimeout(() => finish(false), 4000);
+                };
+            });
+        }
 
-    // 预检测
-    async function preCheck() {
-        let sw = 0, cache = 0, storage = 0;
-        
-        if ('serviceWorker' in navigator) {
-            const regs = await navigator.serviceWorker.getRegistrations();
-            sw = regs.filter(r => {
-                const scope = r.scope || '';
-                return scope.includes(FULL_URL_PREFIX) || 
-                       scope.includes(CURRENT_DIR) ||
-                       scope.includes(PWA_NAME);
-            }).length;
-        }
-        
-        if ('caches' in window) {
-            const keys = await caches.keys();
-            cache = keys.filter(k => isMatch(k)).length;
-        }
-        
-        for (let i = 0; i < localStorage.length; i++) {
-            if (isMatch(localStorage.key(i))) storage++;
-        }
-        
-        document.getElementById('stat-sw').textContent = sw;
-        document.getElementById('stat-cache').textContent = cache;
-        document.getElementById('stat-storage').textContent = storage;
-    }
+        async function clearModels() {
+            setBusy(true);
+            log('开始清除模型缓存', 'warn');
 
-    window.addEventListener('load', preCheck);
+            if ('caches' in window) {
+                if (await caches.delete('transformers-cache')) {
+                    log('已删除旧版模型缓存 transformers-cache', 'ok');
+                }
+            }
+
+            if (await deleteDatabase('vtw-model-cache')) {
+                log('已删除模型数据库 vtw-model-cache', 'ok');
+            }
+
+            log('模型缓存清理完成，转写记录未受影响', 'ok');
+            await refreshStats();
+            setBusy(false);
+        }
+
+        async function clearAll() {
+            if (!window.confirm('确定要删除所有转写记录、录音、模型缓存和本地设置吗？此操作不可撤销。')) {
+                return;
+            }
+            setBusy(true);
+            log('开始清除全部应用数据', 'warn');
+
+            if ('serviceWorker' in navigator) {
+                const regs = ownSwRegistrations(await navigator.serviceWorker.getRegistrations());
+                for (const reg of regs) {
+                    if (await reg.unregister()) log('已注销 Service Worker: ' + reg.scope, 'ok');
+                }
+            }
+
+            if ('caches' in window) {
+                const keys = await caches.keys();
+                for (const key of keys) {
+                    if (isOwnCache(key)) {
+                        await caches.delete(key);
+                        log('已删除缓存: ' + key, 'ok');
+                    }
+                }
+            }
+
+            for (const name of OWN_DBS) {
+                if (await deleteDatabase(name)) log('已删除数据库: ' + name, 'ok');
+            }
+
+            for (const key of ownStorageKeys()) {
+                localStorage.removeItem(key);
+                log('已删除设置: ' + key, 'ok');
+            }
+
+            for (let i = sessionStorage.length - 1; i >= 0; i -= 1) {
+                const key = sessionStorage.key(i);
+                if (key && key.startsWith(STORAGE_PREFIX)) sessionStorage.removeItem(key);
+            }
+
+            log('全部应用数据已清除', 'ok');
+            $('backBtn').style.display = 'block';
+            await refreshStats();
+            setBusy(false);
+        }
+
+        function setBusy(busy) {
+            $('modelsBtn').disabled = busy;
+            $('allBtn').disabled = busy;
+        }
+
+        async function refreshStats() {
+            let sw = 0;
+            let cache = 0;
+            let db = 0;
+            let storage = 0;
+
+            try {
+                if ('serviceWorker' in navigator) {
+                    sw = ownSwRegistrations(await navigator.serviceWorker.getRegistrations()).length;
+                }
+            } catch { /* ignore */ }
+
+            try {
+                if ('caches' in window) {
+                    cache = (await caches.keys()).filter(isOwnCache).length;
+                }
+            } catch { /* ignore */ }
+
+            try {
+                if (indexedDB.databases) {
+                    db = ownDbNames(await indexedDB.databases()).length;
+                } else {
+                    db = OWN_DBS.length;
+                }
+            } catch { /* ignore */ }
+
+            storage = ownStorageKeys().length;
+
+            $('stat-sw').textContent = String(sw);
+            $('stat-cache').textContent = String(cache);
+            $('stat-db').textContent = String(db);
+            $('stat-storage').textContent = String(storage);
+        }
+
+        $('pathInfo').textContent = '当前应用路径：' + BASE_PATH + '  ·  缓存作用域：' + SCOPE_KEY;
+        $('modelsBtn').addEventListener('click', clearModels);
+        $('allBtn').addEventListener('click', clearAll);
+        $('backBtn').addEventListener('click', () => {
+            location.href = BASE_PATH + 'index.html?_=' + Date.now();
+        });
+
+        refreshStats();
+    })();
     </script>
 </body>
 </html>

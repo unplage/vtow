@@ -128,21 +128,23 @@ async function migrateLegacyData(db) {
   const meta = tx.objectStore(DB.meta);
   const blobs = tx.objectStore(DB.blobs);
 
+  // Issue all writes synchronously: awaiting between requests can let the
+  // transaction auto-commit before the blob is written.
   for (const rec of legacy) {
     const { audioBlob, ...metaFields } = rec;
-    const id = await requestToPromise(
-      meta.add({
-        timestamp: metaFields.timestamp || Date.now(),
-        transcript: metaFields.transcript || ' ',
-        language: metaFields.language || 'zh-CN',
-        source: metaFields.source || 'mic',
-        model: metaFields.model || 'whisper-base',
-        segments: Array.isArray(metaFields.segments) ? metaFields.segments : [],
-        duration: metaFields.duration || 0,
-        hasAudio: !!audioBlob,
-      })
-    );
-    if (audioBlob) blobs.put(audioBlob, id);
+    const addReq = meta.add({
+      timestamp: metaFields.timestamp || Date.now(),
+      transcript: metaFields.transcript || ' ',
+      language: metaFields.language || 'zh-CN',
+      source: metaFields.source || 'mic',
+      model: metaFields.model || 'whisper-base',
+      segments: Array.isArray(metaFields.segments) ? metaFields.segments : [],
+      duration: metaFields.duration || 0,
+      hasAudio: !!audioBlob,
+    });
+    addReq.onsuccess = () => {
+      if (audioBlob) blobs.put(audioBlob, addReq.result);
+    };
   }
 
   await txDone(tx);
@@ -169,50 +171,92 @@ export async function addRecording({
   duration = 0,
 }) {
   const db = await openDatabase();
-  const tx = db.transaction([DB.meta, DB.blobs], 'readwrite');
-  const meta = tx.objectStore(DB.meta);
+  const record = {
+    timestamp: Date.now(),
+    transcript: transcript || ' ',
+    language: language || 'zh-CN',
+    source: source || 'mic',
+    model: model || 'whisper-base',
+    segments: (segments || []).map((s) => ({
+      start: Number(s.start) || 0,
+      end: Number(s.end) || 0,
+      text: String(s.text || ''),
+    })),
+    duration: Number(duration) || 0,
+    hasAudio: !!audioBlob,
+  };
 
-  const id = await requestToPromise(
-    meta.add({
-      timestamp: Date.now(),
-      transcript: transcript || ' ',
-      language: language || 'zh-CN',
-      source: source || 'mic',
-      model: model || 'whisper-base',
-      segments: (segments || []).map((s) => ({
-        start: Number(s.start) || 0,
-        end: Number(s.end) || 0,
-        text: String(s.text || ''),
-      })),
-      duration: Number(duration) || 0,
-      hasAudio: !!audioBlob,
-    })
-  );
+  // Write metadata first, in its own transaction, so a full disk can never
+  // lose the transcript because the audio blob failed.
+  const id = await new Promise((resolve, reject) => {
+    const tx = db.transaction(DB.meta, 'readwrite');
+    const req = tx.objectStore(DB.meta).add(record);
+    let value;
+    req.onsuccess = () => {
+      value = req.result;
+    };
+    tx.oncomplete = () => resolve(value);
+    tx.onerror = () => reject(tx.error || req.error || new Error('保存记录失败'));
+    tx.onabort = () => reject(tx.error || new Error('保存记录失败'));
+  });
 
-  if (audioBlob) {
-    try {
+  if (!audioBlob) return id;
+
+  try {
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(DB.blobs, 'readwrite');
       tx.objectStore(DB.blobs).put(audioBlob, id);
-    } catch (err) {
-      // A full disk must not lose the transcript itself.
-      console.warn('保存音频失败，仅保存转写文本:', err);
+      tx.oncomplete = () => resolve();
+      tx.onerror = tx.onabort = () => reject(tx.error || new Error('保存音频失败'));
+    });
+  } catch (err) {
+    console.warn('保存音频失败，仅保存转写文本:', err);
+    try {
+      await new Promise((resolve) => {
+        const tx = db.transaction(DB.meta, 'readwrite');
+        const store = tx.objectStore(DB.meta);
+        const getReq = store.get(id);
+        getReq.onsuccess = () => {
+          const rec = getReq.result;
+          if (rec) {
+            rec.hasAudio = false;
+            store.put(rec);
+          }
+        };
+        tx.oncomplete = tx.onerror = tx.onabort = () => resolve();
+      });
+    } catch {
+      /* metadata already saved; nothing else to do */
     }
   }
 
-  await txDone(tx);
   return id;
 }
 
 export async function updateRecording(id, updates) {
   const db = await openDatabase();
-  const tx = db.transaction(DB.meta, 'readwrite');
-  const store = tx.objectStore(DB.meta);
-  const existing = await requestToPromise(store.get(id));
-  if (!existing) {
-    tx.abort();
-    throw new Error('记录不存在');
-  }
-  store.put({ ...existing, ...updates, id: existing.id });
-  await txDone(tx);
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(DB.meta, 'readwrite');
+    const store = tx.objectStore(DB.meta);
+    const getReq = store.get(id);
+    getReq.onsuccess = () => {
+      const existing = getReq.result;
+      if (!existing) {
+        reject(new Error('记录不存在'));
+        try {
+          tx.abort();
+        } catch {
+          /* ignore */
+        }
+        return;
+      }
+      store.put({ ...existing, ...updates, id: existing.id });
+    };
+    getReq.onerror = () => reject(getReq.error || new Error('读取记录失败'));
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('更新记录失败'));
+    tx.onabort = () => reject(tx.error || new Error('更新记录失败'));
+  });
 }
 
 export async function getRecording(id) {
@@ -298,29 +342,25 @@ export async function getStorageEstimate() {
   }
 }
 
-/** Wipes every local artefact: recordings, model cache and service worker caches. */
-export async function clearAllData() {
-  const db = await openDatabase();
-  await deleteAllRecordings();
-
+/**
+ * Asks the browser to make this origin's storage persistent. Without this,
+ * large downloaded models can be evicted under storage pressure, which is the
+ * main reason a previously downloaded model appeared to "disappear".
+ */
+export async function requestPersistentStorage() {
   try {
-    indexedDB.deleteDatabase('vtw-model-cache');
-  } catch { /* ignore */ }
-  try {
-    indexedDB.deleteDatabase('transformers-cache');
-  } catch { /* ignore */ }
-
-  if ('caches' in window) {
-    const keys = await caches.keys();
-    // Only touch caches that belong to this app.
-    const own = keys.filter((k) => k.startsWith('pwa-cache') || k === 'transformers-cache');
-    await Promise.all(own.map((k) => caches.delete(k)));
+    if (!navigator.storage || !navigator.storage.persist) return false;
+    if (navigator.storage.persisted && (await navigator.storage.persisted())) return true;
+    return await navigator.storage.persist();
+  } catch {
+    return false;
   }
 }
 
 /** One-time migration of legacy data; safe to call on every boot. */
 export async function initStorage() {
   const db = await openDatabase();
+  await requestPersistentStorage();
   await migrateLegacyData(db);
   return db;
 }

@@ -34,9 +34,9 @@
     </script>
 </head>
 <body>
-    <a class="skip-link" href="#mainContent">跳到主要内容</a>
+    <a class="skip-link" href="#mainContent" data-i18n="skipToContent">跳到主要内容</a>
 
-    <div class="app-container" id="mainContent">
+    <div class="app-container" id="mainContent" tabindex="-1">
 
         <div class="update-banner" id="updateBanner" hidden role="status">
             <span data-i18n="updateAvailable">发现新版本</span>
@@ -57,7 +57,7 @@
                     <button type="button" class="icon-btn" id="themeToggle" data-i18n-attr="title:themeToggle,aria-label:themeToggle" title="切换主题" aria-label="切换主题">🌙</button>
                 </div>
             </div>
-            <div class="lang-selector" id="langSelector" role="group" data-i18n-attr="aria-label:modelSelect" aria-label="识别语言">
+            <div class="lang-selector" id="langSelector" role="group" data-i18n-attr="aria-label:languageSelect" aria-label="识别语言">
                 <button type="button" class="lang-option" data-lang="auto" aria-pressed="false">🌐 <span data-i18n="langAuto">自动</span></button>
                 <button type="button" class="lang-option active" data-lang="zh-CN" aria-pressed="true">🇨🇳 <span data-i18n="langZh">中文</span></button>
                 <button type="button" class="lang-option" data-lang="en-US" aria-pressed="false">🇺🇳 <span data-i18n="langEn">英文</span></button>
@@ -71,7 +71,7 @@
                     <span data-i18n="liveLabel">实时记录（带时间戳）</span>
                 </div>
                 <div id="segmentList" class="segment-list" role="log" aria-live="polite" aria-relevant="additions">
-                    <div class="live-placeholder">点击开始，对着麦克风说话…</div>
+                    <div class="live-placeholder" data-i18n="livePlaceholder">点击开始，对着麦克风说话…</div>
                 </div>
                 <div class="audio-meter" id="audioMeter" aria-hidden="true"></div>
                 <div class="status-badge" id="statusBadge" role="status">
@@ -79,7 +79,8 @@
                 </div>
             </section>
 
-            <div class="control-panel" role="group" aria-label="录音控制">
+            <div class="control-panel" role="group" aria-label="录音控制"
+                 data-i18n-attr="aria-label:recordingControls">
                 <button type="button" class="ctrl-btn primary" id="startBtn">
                     <svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg> <span data-i18n="btnStart">开始</span>
                 </button>
@@ -91,7 +92,8 @@
                 </button>
             </div>
 
-            <div class="mode-switch" id="modeSwitch" role="group" aria-label="转写模式">
+            <div class="mode-switch" id="modeSwitch" role="group" aria-label="转写模式"
+                 data-i18n-attr="aria-label:transcriptionMode">
                 <button type="button" class="mode-option active" data-mode="local" aria-pressed="true">
                     🏠 <span data-i18n="modeLocal">本地</span>
                 </button>
@@ -100,17 +102,18 @@
                 </button>
             </div>
 
-            <section class="api-key-section hidden" id="apiKeySection" aria-label="云端配置">
+            <section class="api-key-section hidden" id="apiKeySection" aria-label="云端配置"
+                     data-i18n-attr="aria-label:cloudConfig">
                 <select id="providerSelect" class="api-key-input" data-i18n-attr="aria-label:provider" aria-label="服务商"></select>
                 <input type="password" id="apiKeyInput" class="api-key-input" placeholder="sk-xxxxx"
                        autocomplete="off" spellcheck="false"
                        data-i18n-attr="aria-label:apiKey" aria-label="API Key">
                 <input type="text" id="apiBaseInput" class="api-key-input" placeholder="Base URL"
                        autocomplete="off" spellcheck="false"
-                       data-i18n-attr="aria-label:apiBase" aria-label="接口地址">
+                       data-i18n-attr="aria-label:apiBase,placeholder:apiBase" aria-label="接口地址">
                 <input type="text" id="apiModelInput" class="api-key-input" placeholder="模型名称"
                        autocomplete="off" spellcheck="false"
-                       data-i18n-attr="aria-label:apiModel" aria-label="模型名称">
+                       data-i18n-attr="aria-label:apiModel,placeholder:apiModel" aria-label="模型名称">
                 <div class="api-type-row hidden" id="apiTypeRow">
                     <label for="apiTypeSelect" data-i18n="apiType">接口类型</label>
                     <select id="apiTypeSelect" class="api-key-input">
@@ -121,8 +124,12 @@
                 <button type="button" class="api-key-save-btn" id="saveApiKeyBtn" data-i18n="btnSave">保存</button>
             </section>
 
-            <section class="local-model-section" id="localModelSection" aria-label="本地模型">
+            <section class="local-model-section" id="localModelSection" aria-label="本地模型"
+                     data-i18n-attr="aria-label:localModels">
                 <div class="model-selector" id="modelSelector"></div>
+                <div class="cache-control">
+                    <button type="button" id="clearModelsBtn" class="link-btn" data-i18n="clearModels">清除模型缓存</button>
+                </div>
             </section>
 
             <div class="model-status" id="modelStatus" role="status">⚡ <span data-i18n="modelLoading">模型加载中</span>...</div>
@@ -136,9 +143,6 @@
                     <div id="uploadProgressFill" class="progress-fill"></div>
                 </div>
                 <input type="file" id="fileInput" accept="audio/*,.webm,.mp3,.wav,.m4a,.ogg,.flac,.opus,.aac">
-                <div class="cache-control">
-                    <button type="button" id="clearCacheBtn" class="link-btn" data-i18n="clearCache">清除缓存并重试</button>
-                </div>
             </div>
 
             <div class="shortcut-bar" aria-hidden="true">
@@ -169,7 +173,7 @@
                     </button>
                 </div>
                 <div class="history-list" id="historyList"></div>
-                <div class="history-empty" id="historyEmpty">暂无转写记录</div>
+                <div class="history-empty" id="historyEmpty" data-i18n="noRecords">暂无转写记录</div>
                 <div class="history-pagination" id="historyPagination"></div>
                 <p class="storage-usage" id="storageUsage"></p>
             </section>
@@ -184,7 +188,7 @@
             <div class="modal-header" id="appModalHeader"></div>
             <div class="modal-body" id="appModalBody"></div>
             <div class="modal-footer" id="appModalFooter">
-                <button type="button" class="ctrl-btn" id="appModalCancel">取消</button>
+                <button type="button" class="ctrl-btn" id="appModalCancel" data-i18n="btnCancel">取消</button>
                 <button type="button" class="ctrl-btn primary" id="appModalConfirm">确定</button>
             </div>
         </div>
@@ -199,7 +203,10 @@
                 <div class="progress-bar modal-progress-bar">
                     <div class="progress-fill" id="downloadProgressFill"></div>
                 </div>
-                <div class="progress-text" id="downloadProgressText">准备中…</div>
+                <div class="progress-text" id="downloadProgressText" data-i18n="preparing">准备中…</div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="ctrl-btn" id="downloadCancelBtn" data-i18n="btnCancel">取消</button>
             </div>
         </div>
     </div>

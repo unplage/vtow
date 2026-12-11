@@ -119,23 +119,33 @@ const SHARE_AUDIO_KEY = '/__vtow_shared_audio__';
 const SHARE_TEXT_KEY = '/__vtow_shared_text__';
 
 /**
- * Retrieves (and removes) a file that another app shared with this one.
+ * Retrieves (and removes) a payload that another app shared with this one.
  * The service worker stores it while handling the POST share request.
  */
-export async function consumeSharedFile() {
+export async function consumeSharedPayload() {
   if (!('caches' in window)) return null;
   try {
     const cache = await caches.open(SHARE_CACHE);
-    const response = await cache.match(SHARE_AUDIO_KEY);
-    if (!response) return null;
-    const blob = await response.blob();
+    const [audioResponse, textResponse] = await Promise.all([
+      cache.match(SHARE_AUDIO_KEY),
+      cache.match(SHARE_TEXT_KEY),
+    ]);
+    const blob = audioResponse ? await audioResponse.blob() : null;
+    const text = textResponse ? await textResponse.text() : '';
     await cache.delete(SHARE_AUDIO_KEY);
     await cache.delete(SHARE_TEXT_KEY);
-    return blob;
+    if (!blob && !text) return null;
+    return { blob, text };
   } catch (err) {
-    console.warn('读取分享文件失败:', err);
+    console.warn('读取分享内容失败:', err);
     return null;
   }
+}
+
+/** Backwards-compatible helper that returns only the shared audio file. */
+export async function consumeSharedFile() {
+  const payload = await consumeSharedPayload();
+  return payload ? payload.blob : null;
 }
 
 /**
@@ -154,9 +164,7 @@ export function watchLaunchQueue(onFiles) {
         return;
       }
       if (params?.targetURL) {
-        const url = new URL(params.targetURL, window.location.href);
-        const shared = url.searchParams.get('file');
-        if (shared) onFiles(null, shared);
+        onFiles(null, params.targetURL);
       }
     } catch (err) {
       console.warn('launchQueue 处理失败:', err);

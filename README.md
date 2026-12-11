@@ -11,11 +11,11 @@
 
 | 功能 | 说明 |
 |------|------|
-| **实时录音转写** | AudioWorklet 直接采集 16 kHz PCM，8 秒窗口增量推理，复杂度 O(n) |
+| **实时录音转写** | AudioWorklet 直接采集 16 kHz PCM，3–15 秒按停顿切窗增量推理，复杂度 O(n) |
 | **文件上传转写** | 拖拽/选择音频 → 按 30 秒无重叠分块，任意时长 |
 | **双模式切换** | 本地离线推理 / 云端多服务商 ASR |
 | **四档本地模型** | Tiny / Base / Small / Turbo（后两者按需下载并缓存） |
-| **三档云端服务商** | MiMo、SiliconFlow SiliconFlow、自定义 OpenAI 兼容接口 |
+| **三档云端服务商** | MiMo、SiliconFlow、自定义 OpenAI 兼容接口 |
 | **多格式导出** | TXT / SRT / VTT / JSON / 原始音频，单条与全量 |
 | **历史管理** | 全文搜索、分页、内联编辑、批量删除 |
 | **PWA 能力** | 安装到桌面、离线运行、分享目标、文件关联、快捷方式、主题化图标 |
@@ -31,8 +31,8 @@
 | 应用外壳（HTML/CSS/JS/图标） | ✅ | Service Worker 预缓存 |
 | 推理引擎（Transformers.js + ONNX Runtime WASM） | ✅ | `vendor/` 自托管，SW cache-first |
 | 繁简转换（OpenCC） | ✅ | `vendor/opencc/` 自托管 |
-| Tiny / Base 模型权重 | ✅ | 随仓库分发，首次加载后进入浏览器缓存 |
-| Small / Turbo 模型权重 | ⚠️ | 需首次联网下载（约 250 MB / 800 MB），支持断点续传 |
+| Tiny / Base 模型权重 | ✅ | 随仓库分发，首次加载后写入 IndexedDB 模型缓存 |
+| Small / Turbo 模型权重 | ⚠️ | 需首次联网下载（约 250 MB / 800 MB），4 MB 分块写入并支持断点续传 |
 | 云端 ASR | ❌ | 按需联网 |
 
 **首次使用建议**：联网打开一次以缓存模型与引擎权重，之后即可完全离线使用本地模式。
@@ -50,7 +50,7 @@
 | `whisper-small` | ~250 MB | 高精度 | 按需下载，缓存后离线 |
 | `whisper-large-v3-turbo` | ~800 MB | 最高精度 | 按需下载，缓存后离线 |
 
-> Whisper 单次输入上限 30 秒。实时模式使用 8 秒窗口；文件上传按 30 秒分块，**分块之间不重叠**（重叠会导致边界内容重复）。
+> Whisper 单次输入上限 30 秒。实时模式使用最长 15 秒窗口，检测到尾部停顿可提前切分；文件上传按 30 秒分块，**分块之间不重叠**（重叠会导致边界内容重复）。
 
 ### 云端模型
 
@@ -70,7 +70,7 @@
 - **推理**：[Transformers.js v3.7.5](https://huggingface.co/docs/transformers.js) + ONNX Runtime Web 1.22（WASM）
 - **模型**：[Xenova Whisper ONNX 量化版](https://huggingface.co/models?library=onnx&sort=downloads&search=whisper)，`dtype: q8` / `device: wasm` 固定
 - **音频**：AudioWorklet 采集 → biquad 低通 + 线性重采样 → 16 kHz 单声道 PCM
-- **存储**：IndexedDB（元数据与音频分表存储）
+- **存储**：IndexedDB（元数据与音频分表；模型 4 MB 分块缓存，支持 Range 断点续传与 `storage.persist()`）
 - **PWA**：Service Worker（network-first 导航 / stale-while-revalidate 静态资源 / cache-first 引擎文件）
 
 ---
@@ -151,6 +151,8 @@ python3 -m http.server 8080
 1. 点击上传区或直接拖入音频文件
 2. 自动按 30 秒分块处理（无重叠，无重复文本）
 3. 也可以从系统「分享」菜单把音频发送到本应用
+
+> 清除模型缓存会删除所有已缓存模型（含随应用分发的 Tiny / Base）；转写历史与录音不受影响，但离线使用本地模型前需重新联网缓存。
 
 ### 云端模式
 

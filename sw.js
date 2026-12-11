@@ -11,7 +11,7 @@
  */
 
 const BASE_PATH = self.location.pathname.replace(/[^/]+$/, '');
-const VERSION = 'v1.0.0';
+const VERSION = 'v2.1.0';
 
 /** Identifies this app's cache scope, so sibling PWAs on the same origin are
  *  never touched. */
@@ -67,7 +67,7 @@ const STATIC_EXTENSIONS = new Set([
 ]);
 
 function toAbsolute(path) {
-  return new URL(path, BASE_PATH).toString();
+  return new URL(path, self.registration.scope).toString();
 }
 
 function isStaticResource(url) {
@@ -160,10 +160,10 @@ async function handleShareTarget(request) {
     }
     const text = form.get('text');
     if (text) await cache.put(SHARE_TEXT_KEY, new Response(String(text)));
-    return Response.redirect(new URL('./?share=1', BASE_PATH), 303);
+    return Response.redirect(new URL('./?share=1', self.registration.scope), 303);
   } catch (err) {
     console.warn('[sw] share target failed:', err);
-    return Response.redirect(new URL('./?share=error', BASE_PATH), 303);
+    return Response.redirect(new URL('./?share=error', self.registration.scope), 303);
   }
 }
 
@@ -171,14 +171,18 @@ async function networkFirst(request, preloadPromise) {
   const cache = await caches.open(CACHE_NAME);
   try {
     if (preloadPromise) {
-      const preload = await preloadPromise;
-      if (preload) {
-        cache.put(request, preload.clone());
-        return preload;
+      try {
+        const preload = await preloadPromise;
+        if (preload) {
+          cache.put(request, preload.clone()).catch(() => {});
+          return preload;
+        }
+      } catch {
+        /* fall back to a normal network request */
       }
     }
     const response = await fetch(request);
-    if (response && response.ok) cache.put(request, response.clone());
+    if (response && response.ok) cache.put(request, response.clone()).catch(() => {});
     return response;
   } catch (err) {
     const cached = await cache.match(request, { ignoreSearch: true });
@@ -200,7 +204,7 @@ async function staleWhileRevalidate(request) {
   const cached = await cache.match(request);
   const network = fetch(request)
     .then((response) => {
-      if (response && response.ok) cache.put(request, response.clone());
+      if (response && response.ok) cache.put(request, response.clone()).catch(() => {});
       return response;
     })
     .catch(() => null);
@@ -213,7 +217,7 @@ async function cacheFirst(request) {
   if (cached) return cached;
   try {
     const response = await fetch(request);
-    if (response && response.ok) cache.put(request, response.clone());
+    if (response && response.ok) cache.put(request, response.clone()).catch(() => {});
     return response;
   } catch {
     return new Response('', { status: 504 });

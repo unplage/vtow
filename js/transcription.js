@@ -11,8 +11,16 @@ let workerReady = false;
 let readyModelId = null;
 let messageId = 0;
 let loadFailed = false;
+
 /** Pending local transcriptions, so they can be rejected on abort. */
 const pendingLocal = new Map();
+const pendingStatus = new Map();
+const pendingClear = new Map();
+
+let loadPromise = null;
+let loadResolve = null;
+let loadReject = null;
+let cloudController = null;
 
 const listeners = new Map();
 
@@ -33,6 +41,22 @@ export function on(event, handler) {
   if (!listeners.has(event)) listeners.set(event, new Set());
   listeners.get(event).add(handler);
   return () => listeners.get(event).delete(handler);
+}
+
+function makeError(message, code) {
+  const err = new Error(message);
+  if (code) err.code = code;
+  return err;
+}
+
+function settleLoad(err) {
+  const reject = loadReject;
+  const resolve = loadResolve;
+  loadPromise = null;
+  loadResolve = null;
+  loadReject = null;
+  if (err && reject) reject(err);
+  else if (!err && resolve) resolve();
 }
 
 function ensureWorker() {
@@ -59,17 +83,30 @@ function ensureWorker() {
         workerReady = true;
         readyModelId = msg.modelId;
         loadFailed = false;
+        settleLoad(null);
         emit('model:loaded', { modelId: msg.modelId });
         break;
       case 'download-progress':
         emit('model:download-progress', { url: msg.url, loaded: msg.loaded, total: msg.total });
         break;
-      case 'model-status':
+      case 'model-status': {
+        const pending = pendingStatus.get(msg.requestId);
+        if (pending) {
+          pendingStatus.delete(msg.requestId);
+          pending.resolve(msg);
+        }
         emit('model:status', msg);
         break;
-      case 'model-cache-cleared':
-        emit('model:cache-cleared', { modelId: msg.modelId });
+      }
+      case 'model-cache-cleared': {
+        const pending = pendingClear.get(msg.requestId);
+        if (pending) {
+          pendingClear.delete(msg.requestId);
+          pending.resolve(msg);
+        }
+        emit('model:cache-cleared', { modelId: msg.modelId, all: msg.all });
         break;
+      }
       case 'result':
         emit('transcribe:result', { text: msg.text, chunks: msg.chunks, id: msg.id });
         break;
@@ -79,7 +116,10 @@ function ensureWorker() {
         } else {
           loadFailed = true;
           workerReady = false;
-          emit('model:error', { message: msg.message });
+          readyModelId = null;
+          const code = msg.code || 'load-failed';
+          settleLoad(makeError(msg.message || code, code));
+          emit('model:error', { message: msg.message, code });
         }
         break;
       default:
@@ -87,22 +127,64 @@ function ensureWorker() {
     }
   });
 
-  worker.addEventListener('error', (err) => {
-    console.error('Worker error:', err);
+  worker.addEventListener('error', (event) => {
+    console.error('Worker error:', event);
     workerReady = false;
-    emit('transcribe:error', { message: err.message || 'worker-crash' });
-    emit('model:error', { message: err.message || 'worker-crash' });
+    readyModelId = null;
+    loadFailed = true;
+    const err = makeError(event.message || 'worker-crash', 'worker-crash');
+    settleLoad(err);
+    for (const reject of Array.from(pendingLocal.values())) reject(err);
+    pendingLocal.clear();
+    for (const [id, pending] of pendingStatus) {
+      pendingStatus.delete(id);
+      pending.resolve(null);
+    }
+    for (const [id, pending] of pendingClear) {
+      pendingClear.delete(id);
+      pending.reject(err);
+    }
+    emit('model:error', { message: err.message, code: err.code });
+    try {
+      worker.terminate();
+    } catch {
+      /* ignore */
+    }
+    worker = null;
   });
 
   return worker;
 }
 
+/**
+ * Loads a local model. Resolves once inference is ready and rejects with a
+ * coded error (`aborted`, `superseded`, `load-failed`, `worker-crash`).
+ */
 export function loadModel(modelId) {
   const w = ensureWorker();
   workerReady = false;
   readyModelId = null;
   loadFailed = false;
-  w.postMessage({ type: 'load', modelId });
+
+  if (loadReject) {
+    const reject = loadReject;
+    loadPromise = null;
+    loadResolve = null;
+    loadReject = null;
+    reject(makeError('superseded', 'superseded'));
+  }
+
+  const promise = new Promise((resolve, reject) => {
+    loadResolve = resolve;
+    loadReject = reject;
+  });
+  loadPromise = promise;
+  try {
+    w.postMessage({ type: 'load', modelId });
+  } catch (err) {
+    settleLoad(makeError(err?.message || 'worker-crash', 'worker-crash'));
+  }
+  return promise;
 }
 
 export function isReady() {
@@ -127,12 +209,19 @@ export function getReadyModel() {
  */
 export function transcribe(audioData, language, options = {}) {
   if (options.cloudMode) {
-    return transcribeCloud(audioData, language, options);
+    if (cloudController) cloudController.abort();
+    const controller = new AbortController();
+    cloudController = controller;
+    return transcribeCloud(audioData, language, { ...options, signal: controller.signal }).finally(
+      () => {
+        if (cloudController === controller) cloudController = null;
+      }
+    );
   }
 
   const w = ensureWorker();
   if (!workerReady) {
-    return Promise.reject(new Error('model-not-ready'));
+    return Promise.reject(makeError('model-not-ready', 'model-not-ready'));
   }
 
   const id = ++messageId;
@@ -152,7 +241,7 @@ export function transcribe(audioData, language, options = {}) {
     const timer = setTimeout(() => {
       if (settled) return;
       cleanup();
-      reject(new Error('timeout'));
+      reject(makeError('timeout', 'timeout'));
     }, timeout);
 
     pendingLocal.set(id, (err) => {
@@ -170,30 +259,101 @@ export function transcribe(audioData, language, options = {}) {
     const offError = on('transcribe:error', (detail) => {
       if (settled || detail.id !== id) return;
       cleanup();
-      reject(new Error(detail.message));
+      reject(makeError(detail.message, 'transcribe-failed'));
     });
 
     // Copy into a fresh buffer so the transferable can be detached safely.
     const copy = audioData.slice();
-    w.postMessage({ type: 'transcribe', audioData: copy, language, id }, [copy.buffer]);
+    try {
+      w.postMessage({ type: 'transcribe', audioData: copy, language, id }, [copy.buffer]);
+    } catch (err) {
+      cleanup();
+      reject(makeError(err?.message || 'worker-crash', 'worker-crash'));
+    }
   });
 }
 
 /** Aborts any in-flight transcription; pending promises reject. */
 export function abortTranscription() {
-  const err = new Error('aborted');
-  err.code = 'aborted';
+  if (cloudController) {
+    cloudController.abort();
+    cloudController = null;
+  }
+  const err = makeError('aborted', 'aborted');
   for (const reject of Array.from(pendingLocal.values())) reject(err);
   pendingLocal.clear();
   if (worker) worker.postMessage({ type: 'cancel' });
 }
 
-export function checkModelCache(modelId) {
-  ensureWorker().postMessage({ type: 'get-model-status', modelId });
+/** Cancels an in-flight model download/load. */
+export function abortModelLoad() {
+  if (worker) worker.postMessage({ type: 'abort-load' });
+  workerReady = false;
+  readyModelId = null;
+  const err = makeError('aborted', 'aborted');
+  settleLoad(err);
 }
 
-export function clearModelCache(modelId) {
-  ensureWorker().postMessage({ type: 'clear-model-cache', modelId });
+/** Queries the persistent model cache; resolves to `null` if unavailable. */
+export function checkModelCache(modelId) {
+  const w = ensureWorker();
+  const requestId = ++messageId;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingStatus.delete(requestId);
+      resolve(null);
+    }, 5000);
+    pendingStatus.set(requestId, {
+      resolve: (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+    });
+    try {
+      w.postMessage({ type: 'get-model-status', modelId, requestId });
+    } catch {
+      clearTimeout(timer);
+      pendingStatus.delete(requestId);
+      resolve(null);
+    }
+  });
+}
+
+/**
+ * Clears cached model files. With `all: true` every cached remote model is
+ * removed; otherwise only the given model (or the currently loaded one).
+ */
+export function clearModelCache(modelId, { all = false } = {}) {
+  const w = ensureWorker();
+  const requestId = ++messageId;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pendingClear.delete(requestId);
+      reject(makeError('timeout', 'timeout'));
+    }, 60000);
+    pendingClear.set(requestId, {
+      resolve: (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      reject: (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    });
+    try {
+      w.postMessage({
+        type: 'clear-model-cache',
+        modelId: all ? null : modelId,
+        all,
+        requestId,
+      });
+    } catch (err) {
+      clearTimeout(timer);
+      pendingClear.delete(requestId);
+      reject(makeError(err?.message || 'worker-crash', 'worker-crash'));
+    }
+  });
 }
 
 /** Terminates the worker (used when the app shuts down or reloads). */
@@ -202,5 +362,9 @@ export function disposeWorker() {
     worker.terminate();
     worker = null;
     workerReady = false;
+    readyModelId = null;
   }
+  settleLoad(makeError('aborted', 'aborted'));
+  for (const reject of Array.from(pendingLocal.values())) reject(makeError('aborted', 'aborted'));
+  pendingLocal.clear();
 }

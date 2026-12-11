@@ -4,6 +4,12 @@
  * Runs Transformers.js in a dedicated thread so the UI never blocks. The
  * engine and the ONNX Runtime WASM binary are served from `vendor/`, so the
  * first successful load is enough to make local transcription work offline.
+ *
+ * Remote model files are cached in a single IndexedDB database as fixed-size
+ * chunks. Chunking keeps each write small (so a multi-hundred-MB model does
+ * not require an O(n²) full-buffer copy) and makes interrupted downloads
+ * resumable with an HTTP Range request. Transformers.js' own browser cache is
+ * disabled, so every byte is stored exactly once.
  */
 
 const BASE_URL = new URL('../', import.meta.url);
@@ -21,22 +27,43 @@ globalThis.__VTW_WASM_THREADS__ = self.crossOriginIsolated
 /* ------------------------------------------------------------------ */
 
 const CACHE_DB = 'vtw-model-cache';
-const CACHE_STORE = 'files';
+const CACHE_VERSION = 2;
+const FILES = 'files';
+const CHUNKS = 'chunks';
+const CHUNK_SIZE = 4 * 1024 * 1024;
 
 let cacheDbPromise = null;
 
 function openCacheDb() {
   if (cacheDbPromise) return cacheDbPromise;
   cacheDbPromise = new Promise((resolve, reject) => {
-    const req = indexedDB.open(CACHE_DB, 1);
+    let req;
+    try {
+      req = indexedDB.open(CACHE_DB, CACHE_VERSION);
+    } catch (err) {
+      reject(err);
+      return;
+    }
     req.onupgradeneeded = () => {
       const db = req.result;
-      if (!db.objectStoreNames.contains(CACHE_STORE)) {
-        db.createObjectStore(CACHE_STORE, { keyPath: 'url' });
+      // v1 stored each whole file in a single record; drop it once.
+      if (req.oldVersion < 2 && db.objectStoreNames.contains(FILES)) {
+        db.deleteObjectStore(FILES);
+      }
+      if (!db.objectStoreNames.contains(FILES)) {
+        db.createObjectStore(FILES, { keyPath: 'url' });
+      }
+      if (!db.objectStoreNames.contains(CHUNKS)) {
+        db.createObjectStore(CHUNKS, { keyPath: 'key' });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error('无法打开模型缓存'));
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => db.close();
+      resolve(db);
+    };
+    req.onerror = () => reject(req.error || new Error('model-cache-open-failed'));
+    req.onblocked = () => reject(new Error('model-cache-blocked'));
   }).catch((err) => {
     cacheDbPromise = null;
     throw err;
@@ -44,11 +71,15 @@ function openCacheDb() {
   return cacheDbPromise;
 }
 
-async function cacheGet(url) {
+function chunkKey(url, index) {
+  return `${url}\u0000${String(index).padStart(8, '0')}`;
+}
+
+async function getFileMeta(url) {
   try {
     const db = await openCacheDb();
     return await new Promise((resolve) => {
-      const req = db.transaction(CACHE_STORE, 'readonly').objectStore(CACHE_STORE).get(url);
+      const req = db.transaction(FILES, 'readonly').objectStore(FILES).get(url);
       req.onsuccess = () => resolve(req.result || null);
       req.onerror = () => resolve(null);
     });
@@ -57,55 +88,435 @@ async function cacheGet(url) {
   }
 }
 
-async function cachePut(url, data, totalSize, complete) {
+async function getChunk(key) {
   try {
     const db = await openCacheDb();
-    await new Promise((resolve) => {
-      const tx = db.transaction(CACHE_STORE, 'readwrite');
-      tx.objectStore(CACHE_STORE).put({
-        url,
-        data,
-        size: data.byteLength,
-        totalSize: totalSize || data.byteLength,
-        complete: !!complete,
-        downloadedAt: Date.now(),
-      });
-      tx.oncomplete = resolve;
-      tx.onerror = resolve;
-      tx.onabort = resolve;
+    return await new Promise((resolve) => {
+      const req = db.transaction(CHUNKS, 'readonly').objectStore(CHUNKS).get(key);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
     });
-  } catch { /* cache is best-effort */ }
+  } catch {
+    return null;
+  }
 }
 
-async function cacheDelete(modelId) {
+async function writeMeta(meta) {
   try {
     const db = await openCacheDb();
-    const files = await new Promise((resolve) => {
-      const req = db.transaction(CACHE_STORE, 'readonly').objectStore(CACHE_STORE).getAll();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(FILES, 'readwrite');
+      tx.objectStore(FILES).put(meta);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = tx.onabort = () => resolve(false);
+    });
+  } catch {
+    return false;
+  }
+}
+
+async function writeChunk(url, index, data) {
+  try {
+    const db = await openCacheDb();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(CHUNKS, 'readwrite');
+      tx.objectStore(CHUNKS).put({ key: chunkKey(url, index), url, index, data });
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = tx.onabort = () => resolve(false);
+    });
+  } catch {
+    return false;
+  }
+}
+
+async function deleteFile(url) {
+  try {
+    const db = await openCacheDb();
+    const keys = await new Promise((resolve) => {
+      const tx = db.transaction(CHUNKS, 'readonly');
+      const req = tx
+        .objectStore(CHUNKS)
+        .getAllKeys(IDBKeyRange.bound(`${url}\u0000`, `${url}\u0001`));
       req.onsuccess = () => resolve(req.result || []);
       req.onerror = () => resolve([]);
     });
     await new Promise((resolve) => {
-      const tx = db.transaction(CACHE_STORE, 'readwrite');
-      const store = tx.objectStore(CACHE_STORE);
-      files.filter((f) => f.url.includes(modelId)).forEach((f) => store.delete(f.url));
-      tx.oncomplete = resolve;
-      tx.onerror = resolve;
+      const tx = db.transaction([FILES, CHUNKS], 'readwrite');
+      tx.objectStore(FILES).delete(url);
+      const chunks = tx.objectStore(CHUNKS);
+      keys.forEach((key) => chunks.delete(key));
+      tx.oncomplete = tx.onerror = tx.onabort = () => resolve();
     });
-  } catch { /* ignore */ }
+  } catch {
+    /* cache is best-effort */
+  }
+}
+
+async function cacheEntries(modelId) {
+  try {
+    const db = await openCacheDb();
+    const files = await new Promise((resolve) => {
+      const req = db.transaction(FILES, 'readonly').objectStore(FILES).getAll();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => resolve([]);
+    });
+    return modelId ? files.filter((f) => f.url.includes(modelId)) : files;
+  } catch {
+    return [];
+  }
+}
+
+async function clearAllModelCache() {
+  try {
+    const db = await openCacheDb();
+    await new Promise((resolve) => {
+      const tx = db.transaction([FILES, CHUNKS], 'readwrite');
+      tx.objectStore(FILES).clear();
+      tx.objectStore(CHUNKS).clear();
+      tx.oncomplete = tx.onerror = tx.onabort = () => resolve();
+    });
+  } catch {
+    /* ignore */
+  }
+}
+
+async function clearModelCache(modelId) {
+  if (!modelId) {
+    await clearAllModelCache();
+    return;
+  }
+  const entries = await cacheEntries(modelId);
+  await Promise.all(entries.map((entry) => deleteFile(entry.url)));
 }
 
 function mimeFromUrl(url) {
-  if (url.endsWith('.json')) return 'application/json';
-  if (url.endsWith('.txt')) return 'text/plain';
-  if (url.endsWith('.onnx')) return 'application/octet-stream';
+  const clean = url.split(/[?#]/)[0];
+  if (clean.endsWith('.json')) return 'application/json';
+  if (clean.endsWith('.txt')) return 'text/plain';
   return 'application/octet-stream';
 }
 
+function isAbortError(err) {
+  return !!err && (err.name === 'AbortError' || err.code === 20 || err.code === 'aborted');
+}
+
+function makeAbortError() {
+  const err = new Error('aborted');
+  err.name = 'AbortError';
+  err.code = 'aborted';
+  return err;
+}
+
 /**
- * Wraps fetch so that remote model files are streamed to disk and can resume
- * after an interrupted download. Only remote Hugging Face URLs are touched --
- * same-origin local model files must not be duplicated into this cache.
+ * Model requests we cache: remote Hugging Face files and the same-origin
+ * `/models/` files that ship with the app. Caching the bundled files here (and
+ * not in the Service Worker) keeps exactly one persistent copy and makes local
+ * models usable offline even before the Service Worker takes control.
+ */
+function isModelUrl(url) {
+  try {
+    const parsed = new URL(url);
+    if (parsed.origin === self.location.origin) {
+      return parsed.pathname.includes('/models/');
+    }
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'huggingface.co' ||
+      host === 'hf.co' ||
+      host.endsWith('.huggingface.co') ||
+      host.endsWith('.hf.co')
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Replays a fully cached file as a stream so the caller never loads it all
+ *  into memory at once. */
+function responseFromCache(meta) {
+  const totalChunks =
+    meta.chunks || Math.ceil((meta.loaded || 0) / CHUNK_SIZE) || 0;
+  let index = 0;
+  const stream = new ReadableStream({
+    async pull(controller) {
+      if (index >= totalChunks) {
+        controller.close();
+        return;
+      }
+      const record = await getChunk(chunkKey(meta.url, index));
+      if (!record || !record.data) {
+        controller.error(new Error('model-cache-incomplete'));
+        return;
+      }
+      controller.enqueue(new Uint8Array(record.data));
+      index += 1;
+      if (index >= totalChunks) controller.close();
+    },
+  });
+  const headers = {
+    'Content-Type': mimeFromUrl(meta.url),
+    'Content-Length': String(meta.loaded || 0),
+  };
+  return new Response(stream, { status: 200, headers });
+}
+
+/**
+ * Streams a network response to the caller while persisting whole chunks.
+ * The caller receives bytes immediately; backpressure is applied by awaiting
+ * each chunk write between reads.
+ */
+function streamToCache(url, response, { start, index, totalSize, signal }) {
+  const reader = response.body.getReader();
+  let loaded = start;
+  let persisted = start;
+  let chunkIndex = index;
+  let cacheOk = true;
+  let buffered = new Uint8Array(CHUNK_SIZE);
+  let bufferedLen = 0;
+  let lastPost = 0;
+
+  const contentType = mimeFromUrl(url);
+  const postProgress = (force = false) => {
+    if (!force && loaded - lastPost < 262144 && !(totalSize && loaded >= totalSize)) return;
+    lastPost = loaded;
+    self.postMessage({
+      type: 'download-progress',
+      url,
+      loaded,
+      total: totalSize || 0,
+    });
+  };
+
+  const body = new ReadableStream({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          if (bufferedLen > 0 && cacheOk) {
+            const slice = buffered.slice(0, bufferedLen);
+            const ok = await writeChunk(url, chunkIndex, slice.buffer);
+            if (ok) {
+              persisted += bufferedLen;
+              chunkIndex += 1;
+            } else {
+              cacheOk = false;
+            }
+            bufferedLen = 0;
+          }
+
+          const truncated = !!totalSize && loaded < totalSize;
+          const complete = cacheOk && !truncated && (!totalSize || persisted >= totalSize);
+          if (cacheOk || persisted > start) {
+            await writeMeta({
+              url,
+              loaded: persisted,
+              totalSize: totalSize || persisted,
+              chunks: chunkIndex,
+              complete,
+              updatedAt: Date.now(),
+            });
+          }
+          postProgress(true);
+
+          if (truncated) {
+            controller.error(new Error('model-download-incomplete'));
+            return;
+          }
+          controller.close();
+          return;
+        }
+
+        if (signal && signal.aborted) {
+          controller.error(makeAbortError());
+          return;
+        }
+
+        controller.enqueue(value);
+        loaded += value.byteLength;
+        postProgress();
+
+        if (!cacheOk) return;
+
+        let offset = 0;
+        while (offset < value.byteLength) {
+          const space = CHUNK_SIZE - bufferedLen;
+          const take = Math.min(space, value.byteLength - offset);
+          buffered.set(value.subarray(offset, offset + take), bufferedLen);
+          bufferedLen += take;
+          offset += take;
+
+          if (bufferedLen === CHUNK_SIZE) {
+            const slice = buffered.slice(0, CHUNK_SIZE);
+            const ok = await writeChunk(url, chunkIndex, slice.buffer);
+            if (ok) {
+              persisted += CHUNK_SIZE;
+              chunkIndex += 1;
+              bufferedLen = 0;
+              await writeMeta({
+                url,
+                loaded: persisted,
+                totalSize: totalSize || 0,
+                chunks: chunkIndex,
+                complete: false,
+                updatedAt: Date.now(),
+              });
+            } else {
+              cacheOk = false;
+              bufferedLen = 0;
+            }
+          }
+        }
+      } catch (err) {
+        controller.error(err);
+      }
+    },
+    cancel(reason) {
+      try {
+        reader.cancel(reason);
+      } catch {
+        /* ignore */
+      }
+    },
+  });
+
+  const headers = { 'Content-Type': contentType };
+  if (totalSize) headers['Content-Length'] = String(totalSize);
+  return new Response(body, { status: 200, headers });
+}
+
+/**
+ * Downloads a model file, resuming with a Range request when a partial copy is
+ * already cached. Handles servers that ignore Range and hosts that redirect
+ * to a CDN (the Range header can be dropped across a cross-origin redirect).
+ */
+async function fetchModelFile(cacheUrl, init, signal, originalFetch) {
+  const meta = await getFileMeta(cacheUrl);
+  let start = 0;
+  let index = 0;
+  let totalSize = 0;
+
+  if (meta && meta.chunks > 0 && meta.loaded > 0) {
+    start = meta.loaded;
+    index = meta.chunks;
+    totalSize = meta.totalSize || 0;
+    if (meta.complete) {
+      self.postMessage({
+        type: 'download-progress',
+        url: cacheUrl,
+        loaded: start,
+        total: start,
+      });
+      return responseFromCache(meta);
+    }
+    // Only whole chunks are persisted for incomplete downloads. A partial
+    // tail means the previous attempt was truncated; restart cleanly.
+    if (start % CHUNK_SIZE !== 0) {
+      await deleteFile(cacheUrl);
+      start = 0;
+      index = 0;
+      totalSize = 0;
+    }
+  }
+
+  let requestUrl = cacheUrl;
+
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const headers = new Headers((init && init.headers) || {});
+    if (start > 0) headers.set('Range', `bytes=${start}-`);
+
+    const response = await originalFetch(requestUrl, {
+      ...(init || {}),
+      headers,
+      signal,
+      redirect: 'follow',
+    });
+
+    if (response.status === 416) {
+      try {
+        await response.body?.cancel();
+      } catch {
+        /* ignore */
+      }
+      await deleteFile(cacheUrl);
+      start = 0;
+      index = 0;
+      totalSize = 0;
+      requestUrl = cacheUrl;
+      continue;
+    }
+
+    if (!response.ok) return response;
+    if (!response.body) return response;
+
+    if (response.status === 206) {
+      const contentRange = response.headers.get('Content-Range') || '';
+      const match = /bytes\s+(\d+)-(\d+)\/(\d+|\*)/i.exec(contentRange);
+      let rangeStart = start;
+      if (match) {
+        rangeStart = Number(match[1]);
+        if (match[3] !== '*') totalSize = Number(match[3]);
+      }
+      if (rangeStart !== start) {
+        try {
+          await response.body.cancel();
+        } catch {
+          /* ignore */
+        }
+        await deleteFile(cacheUrl);
+        start = 0;
+        index = 0;
+        totalSize = 0;
+        requestUrl = cacheUrl;
+        continue;
+      }
+      const length = Number(response.headers.get('Content-Length') || 0);
+      if (!totalSize && length) totalSize = start + length;
+    } else if (response.status === 200) {
+      if (start > 0) {
+        const finalUrl = response.url || requestUrl;
+        if (finalUrl && finalUrl !== requestUrl) {
+          // The redirect target may honour Range even though the first hop
+          // dropped it. Retry against the final URL without losing chunks.
+          try {
+            await response.body.cancel();
+          } catch {
+            /* ignore */
+          }
+          requestUrl = finalUrl;
+          continue;
+        }
+        // The server really ignored Range; restart from zero.
+        try {
+          await response.body.cancel();
+        } catch {
+          /* ignore */
+        }
+        await deleteFile(cacheUrl);
+        start = 0;
+        index = 0;
+        totalSize = 0;
+        requestUrl = cacheUrl;
+        continue;
+      }
+      const length = Number(response.headers.get('Content-Length') || 0);
+      if (length) totalSize = length;
+    } else {
+      return response;
+    }
+
+    return streamToCache(cacheUrl, response, { start, index, totalSize, signal });
+  }
+
+  throw new Error('model-download-failed');
+}
+
+let loadAbort = null;
+
+/**
+ * Wraps fetch so remote model files are streamed to disk and can resume after
+ * an interruption. There is deliberately no silent fallback on abort or
+ * network errors: retrying behind the caller's back used to duplicate the
+ * download and hide cancellation.
  */
 function installResumableFetch() {
   if (globalThis.__vtwFetchPatched) return;
@@ -114,92 +525,30 @@ function installResumableFetch() {
   const originalFetch = globalThis.fetch.bind(globalThis);
 
   globalThis.fetch = async (input, init) => {
-    const url = typeof input === 'string' ? input : input instanceof Request ? input.url : '';
-    const isRemoteModel = /^https:\/\/(huggingface\.co|cdn-lfs\.|cas-bridge\.xethub\.hf\.co)/.test(url);
-    if (!isRemoteModel) return originalFetch(input, init);
+    const rawUrl =
+      typeof input === 'string' ? input : input instanceof Request ? input.url : '';
+    if (!rawUrl) return originalFetch(input, init);
 
+    let url;
     try {
-      const cached = await cacheGet(url);
-      if (cached && cached.complete && cached.data && cached.data.byteLength > 0) {
-        self.postMessage({
-          type: 'download-progress',
-          url,
-          loaded: cached.data.byteLength,
-          total: cached.data.byteLength,
-        });
-        return new Response(cached.data, {
-          status: 200,
-          headers: {
-            'Content-Type': mimeFromUrl(url),
-            'Content-Length': String(cached.data.byteLength),
-          },
-        });
-      }
-
-      const startByte = cached && cached.data ? cached.data.byteLength : 0;
-      const options = { ...(init || {}) };
-      if (startByte > 0) {
-        options.headers = { ...(options.headers || {}), Range: `bytes=${startByte}-` };
-      }
-
-      const response = await originalFetch(input, options);
-      if (response.status === 404) return response;
-
-      const contentLength = parseInt(response.headers.get('Content-Length') || '0', 10);
-      const totalSize = (cached && cached.totalSize) || startByte + contentLength || 0;
-
-      if (startByte > 0 && response.status === 206) {
-        const newData = await response.arrayBuffer();
-        const combined = new Uint8Array(startByte + newData.byteLength);
-        combined.set(new Uint8Array(cached.data), 0);
-        combined.set(new Uint8Array(newData), startByte);
-        const full = combined.buffer;
-        await cachePut(url, full, totalSize, true);
-        self.postMessage({ type: 'download-progress', url, loaded: full.byteLength, total: full.byteLength });
-        return new Response(full, {
-          status: 200,
-          headers: { 'Content-Type': mimeFromUrl(url), 'Content-Length': String(full.byteLength) },
-        });
-      }
-
-      if (!response.body) return response;
-
-      const reader = response.body.getReader();
-      const parts = [];
-      let loaded = 0;
-      let lastSave = 0;
-
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        parts.push(value);
-        loaded += value.byteLength;
-        self.postMessage({
-          type: 'download-progress',
-          url,
-          loaded: startByte + loaded,
-          total: totalSize,
-        });
-
-        // Checkpoint every 8 MB so an interrupted download can resume.
-        if (loaded - lastSave > 8 * 1024 * 1024) {
-          const partial = await new Blob(parts).arrayBuffer();
-          await cachePut(url, partial, totalSize, false);
-          lastSave = loaded;
-        }
-      }
-
-      const full = await new Blob(parts).arrayBuffer();
-      await cachePut(url, full, totalSize, true);
-      self.postMessage({ type: 'download-progress', url, loaded: full.byteLength, total: full.byteLength });
-
-      return new Response(full, {
-        status: 200,
-        headers: { 'Content-Type': mimeFromUrl(url), 'Content-Length': String(full.byteLength) },
-      });
-    } catch (err) {
-      console.warn('model download failed, falling back to plain fetch:', err);
+      url = new URL(rawUrl, self.location.href).href;
+    } catch {
       return originalFetch(input, init);
+    }
+    if (!isModelUrl(url)) return originalFetch(input, init);
+
+    const signal = (init && init.signal) || (loadAbort && loadAbort.signal) || undefined;
+    try {
+      return await fetchModelFile(url, init, signal, originalFetch);
+    } catch (err) {
+      if (isAbortError(err)) throw err;
+      // If IndexedDB itself is unavailable (private mode, quota errors), let
+      // the plain request through so the model can still be used this session.
+      if (/model-cache-(open-failed|blocked)/.test(String(err && err.message))) {
+        return originalFetch(input, init);
+      }
+      console.warn('[model-cache] download failed:', err);
+      throw err;
     }
   };
 }
@@ -223,7 +572,10 @@ async function loadEngine() {
       const mod = await import(new URL('vendor/transformers/transformers.bundle.js', BASE_URL).href);
       mod.env.allowLocalModels = true;
       mod.env.allowRemoteModels = true;
-      mod.env.useBrowserCache = true;
+      // We own model persistence; disable Transformers.js' Cache API layer so
+      // files are not stored twice.
+      mod.env.useBrowserCache = false;
+      mod.env.useFSCache = false;
       return mod;
     })();
   }
@@ -331,7 +683,6 @@ async function transcribeAudio(audioData, language) {
     chunk_length_s: 0,
   });
 
-  const lang = normaliseLanguage(language);
   const text = toSimplified(filterHallucinations(restorePunctuation(result.text || '', language)));
   const chunks = (result.chunks || [])
     .filter((c) => c.text && c.text.trim())
@@ -344,7 +695,7 @@ async function transcribeAudio(audioData, language) {
       };
     });
 
-  return { text, chunks, lang };
+  return { text, chunks };
 }
 
 /* ------------------------------------------------------------------ */
@@ -357,18 +708,52 @@ self.addEventListener('message', async (event) => {
   switch (msg.type) {
     case 'load': {
       const token = ++loadToken;
+      if (loadAbort) {
+        try {
+          loadAbort.abort();
+        } catch {
+          /* ignore */
+        }
+      }
+      const controller = new AbortController();
+      loadAbort = controller;
       const modelId = msg.modelId;
       try {
         self.postMessage({ type: 'model-loading', modelId });
         const pipe = await loadModel(modelId);
-        if (token !== loadToken) return; // superseded by a newer request
+        if (token !== loadToken || controller.signal.aborted) return;
         asrPipeline = pipe;
         currentModelId = modelId;
         self.postMessage({ type: 'loaded', modelId });
       } catch (err) {
         if (token !== loadToken) return;
-        self.postMessage({ type: 'error', message: err?.message || String(err) });
+        asrPipeline = null;
+        currentModelId = null;
+        const aborted = controller.signal.aborted || isAbortError(err);
+        self.postMessage({
+          type: 'error',
+          code: aborted ? 'aborted' : 'load-failed',
+          message: aborted ? 'aborted' : err?.message || String(err),
+        });
+      } finally {
+        if (token === loadToken) loadAbort = null;
       }
+      break;
+    }
+
+    case 'abort-load': {
+      loadToken += 1;
+      if (loadAbort) {
+        try {
+          loadAbort.abort();
+        } catch {
+          /* ignore */
+        }
+        loadAbort = null;
+      }
+      asrPipeline = null;
+      currentModelId = null;
+      self.postMessage({ type: 'error', code: 'aborted', message: 'aborted' });
       break;
     }
 
@@ -392,39 +777,34 @@ self.addEventListener('message', async (event) => {
     }
 
     case 'get-model-status': {
-      const entries = await cacheGetEntries(msg.modelId);
-      const total = entries.reduce((sum, e) => sum + (e.size || 0), 0);
-      const complete = entries.length > 0 && entries.every((e) => e.complete);
+      const entries = await cacheEntries(msg.modelId);
+      const total = entries.reduce((sum, entry) => sum + (entry.loaded || 0), 0);
+      const complete = entries.length > 0 && entries.every((entry) => entry.complete);
       self.postMessage({
         type: 'model-status',
+        requestId: msg.requestId,
         modelId: msg.modelId,
         cached: entries.length > 0,
         complete,
         totalBytes: total,
+        files: entries.length,
       });
       break;
     }
 
     case 'clear-model-cache': {
-      await cacheDelete(msg.modelId || currentModelId);
-      self.postMessage({ type: 'model-cache-cleared', modelId: msg.modelId || currentModelId });
+      const modelId = msg.all ? null : msg.modelId || currentModelId;
+      await clearModelCache(modelId);
+      self.postMessage({
+        type: 'model-cache-cleared',
+        requestId: msg.requestId,
+        modelId: modelId || null,
+        all: !!msg.all,
+      });
       break;
     }
+
+    default:
+      break;
   }
 });
-
-async function cacheGetEntries(modelId) {
-  try {
-    const db = await openCacheDb();
-    const files = await new Promise((resolve) => {
-      const req = db.transaction(CACHE_STORE, 'readonly').objectStore(CACHE_STORE).getAll();
-      req.onsuccess = () => resolve(req.result || []);
-      req.onerror = () => resolve([]);
-    });
-    return files
-      .filter((f) => !modelId || f.url.includes(modelId))
-      .map((f) => ({ url: f.url, size: f.size, complete: f.complete }));
-  } catch {
-    return [];
-  }
-}

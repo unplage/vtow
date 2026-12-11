@@ -17,6 +17,9 @@ class VtoWPcmCapture extends AudioWorkletProcessor {
     const opts = (options && options.processorOptions) || {};
     this.targetRate = opts.targetRate || 16000;
     this.ratio = sampleRate / this.targetRate;
+    // Absolute input/output positions: process() is called with small blocks,
+    // so the phase must survive across calls instead of restarting at i = 0.
+    this.inIndex = 0;
     this.nextOut = 0;
     this.prev = 0;
 
@@ -73,9 +76,10 @@ class VtoWPcmCapture extends AudioWorkletProcessor {
 
     for (let i = 0; i < ch.length; i++) {
       const x = this.filter(ch[i]);
+      const position = this.inIndex + i;
 
-      while (this.nextOut <= i) {
-        const t = this.nextOut - (i - 1); // 0 < t <= 1
+      while (this.nextOut <= position) {
+        const t = Math.max(0, Math.min(1, this.nextOut - (position - 1)));
         const s = this.prev * (1 - t) + x * t;
         if (this.outLen >= this.out.length) {
           this.flush();
@@ -87,6 +91,7 @@ class VtoWPcmCapture extends AudioWorkletProcessor {
       this.prev = x;
     }
 
+    this.inIndex += ch.length;
     this.flush();
     return true;
   }

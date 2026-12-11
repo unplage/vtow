@@ -71,17 +71,21 @@ let toastTimer = null;
 
 function ensureToast() {
   if (toastEl && document.body.contains(toastEl)) return toastEl;
-  toastEl = document.createElement('div');
-  toastEl.id = 'toast';
+  toastEl = document.getElementById('toast');
+  if (!toastEl) {
+    toastEl = document.createElement('div');
+    toastEl.id = 'toast';
+    document.body.appendChild(toastEl);
+  }
   toastEl.setAttribute('role', 'status');
   toastEl.setAttribute('aria-live', 'polite');
-  document.body.appendChild(toastEl);
   return toastEl;
 }
 
 export function showToast(message, duration = 2600) {
   const el = ensureToast();
   el.textContent = message;
+  el.classList.remove('error');
   el.classList.add('show');
   if (toastTimer) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
@@ -115,9 +119,11 @@ function focusableIn(container) {
 
 function closeDialog(result) {
   if (!dialogState) return;
-  const { modal, resolve, onClose } = dialogState;
+  const { modal, resolve, onClose, cleanup } = dialogState;
   dialogState = null;
+  if (cleanup) cleanup();
   modal.classList.add('hidden');
+  modal.setAttribute('aria-hidden', 'true');
   document.body.classList.remove('modal-open');
   if (onClose) onClose();
   resolve(result);
@@ -165,6 +171,8 @@ export function showDialog({
   danger = false,
   showCancel = true,
 } = {}) {
+  if (dialogState) closeDialog(false);
+
   const modal = document.getElementById('appModal');
   if (!modal) return Promise.resolve(false);
 
@@ -182,7 +190,7 @@ export function showDialog({
     confirmBtn.classList.toggle('danger', danger);
   }
   if (cancelBtn) {
-    cancelBtn.textContent = cancelLabel || t('statusIdle');
+    cancelBtn.textContent = cancelLabel || t('btnCancel');
     cancelBtn.classList.toggle('hidden', !showCancel);
   }
 
@@ -197,23 +205,20 @@ export function showDialog({
   });
 
   return new Promise((resolve) => {
+    const onConfirm = () => closeDialog(true);
+    const onCancel = () => closeDialog(false);
+    const cleanup = () => {
+      if (confirmBtn) confirmBtn.removeEventListener('click', onConfirm);
+      if (cancelBtn) cancelBtn.removeEventListener('click', onCancel);
+    };
+
     dialogState = {
       modal,
       resolve,
+      cleanup,
       onClose: () => {
         if (previouslyFocused && previouslyFocused.focus) previouslyFocused.focus();
       },
-    };
-
-    const onConfirm = () => {
-      confirmBtn.removeEventListener('click', onConfirm);
-      cancelBtn.removeEventListener('click', onCancel);
-      closeDialog(true);
-    };
-    const onCancel = () => {
-      confirmBtn.removeEventListener('click', onConfirm);
-      cancelBtn.removeEventListener('click', onCancel);
-      closeDialog(false);
     };
 
     if (confirmBtn) confirmBtn.addEventListener('click', onConfirm);
@@ -236,6 +241,7 @@ export function showDownloadProgress(percent, loaded, total) {
   if (!modal) return;
   modal.classList.remove('hidden');
   modal.setAttribute('aria-hidden', 'false');
+  document.body.classList.add('modal-open');
   if (fill) fill.style.width = `${Math.min(100, Math.max(0, percent))}%`;
   if (text) {
     const l = loaded ? formatSize(loaded) : '—';
@@ -249,6 +255,7 @@ export function hideDownloadProgress() {
   if (!modal) return;
   modal.classList.add('hidden');
   modal.setAttribute('aria-hidden', 'true');
+  if (!dialogState) document.body.classList.remove('modal-open');
 }
 
 function formatSize(bytes) {

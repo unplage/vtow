@@ -60,9 +60,9 @@ function renderSegmentList(rec) {
   }
   return segs
     .map(
-      (s) => `<div class="history-seg">
+      (s, index) => `<div class="history-seg">
         <span class="history-seg-time">${formatDuration(s.start)}–${formatDuration(s.end)}</span>
-        <span class="history-seg-text" data-seg-index="${segs.indexOf(s)}">${escapeHtml(s.text)}</span>
+        <span class="history-seg-text" data-seg-index="${index}">${escapeHtml(s.text)}</span>
       </div>`
     )
     .join('');
@@ -143,9 +143,9 @@ function renderPagination() {
   pagination.innerHTML = pages
     .map((p) =>
       p === 'prev'
-        ? `<button class="page-btn" data-page="prev"${currentPage === 1 ? ' disabled' : ''} aria-label="Previous page">‹</button>`
+        ? `<button class="page-btn" data-page="prev"${currentPage === 1 ? ' disabled' : ''} aria-label="${escapeHtml(t('prevPage'))}">‹</button>`
         : p === 'next'
-          ? `<button class="page-btn" data-page="next"${currentPage === totalPages ? ' disabled' : ''} aria-label="Next page">›</button>`
+          ? `<button class="page-btn" data-page="next"${currentPage === totalPages ? ' disabled' : ''} aria-label="${escapeHtml(t('nextPage'))}">›</button>`
           : p
     )
     .join('');
@@ -164,6 +164,13 @@ export async function refreshHistory() {
     offset,
   });
   totalRecords = total;
+  recordsById.clear();
+
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  if (currentPage > totalPages) {
+    currentPage = totalPages;
+    return refreshHistory();
+  }
 
   const empty = $('historyEmpty');
   const countEl = $('historyCount');
@@ -180,7 +187,6 @@ export async function refreshHistory() {
   }
 
   if (empty) empty.style.display = 'none';
-  recordsById.clear();
   items.forEach((rec) => recordsById.set(Number(rec.id), rec));
   list.innerHTML = items.map(renderItem).join('');
   renderPagination();

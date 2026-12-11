@@ -8,7 +8,11 @@ let sharedContext = null;
 export function getSharedAudioContext() {
   if (!sharedContext || sharedContext.state === 'closed') {
     const Ctx = window.AudioContext || window.webkitAudioContext;
-    sharedContext = new Ctx({ sampleRate: AUDIO.sampleRate });
+    try {
+      sharedContext = new Ctx({ sampleRate: AUDIO.sampleRate });
+    } catch {
+      sharedContext = new Ctx();
+    }
   }
   return sharedContext;
 }
@@ -31,6 +35,11 @@ export async function decodeAudioBlob(blob) {
 
 async function resampleToMono16k(audioBuffer) {
   const duration = audioBuffer.duration;
+  if (duration > AUDIO.maxDurationSec) {
+    const err = new Error('audio-too-long');
+    err.code = 'audio-too-long';
+    throw err;
+  }
   const frames = Math.max(1, Math.ceil(duration * AUDIO.sampleRate));
   const offline = new OfflineAudioContext(1, frames, AUDIO.sampleRate);
   const source = offline.createBufferSource();

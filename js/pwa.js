@@ -29,6 +29,7 @@ export function onPwaEvent(event, handler) {
  */
 export function registerServiceWorker() {
   if (!('serviceWorker' in navigator)) return Promise.resolve(null);
+  let controlled = !!navigator.serviceWorker.controller;
 
   return navigator.serviceWorker
     .register(new URL('../sw.js', import.meta.url), { scope: './' })
@@ -51,6 +52,12 @@ export function registerServiceWorker() {
       let reloading = false;
       navigator.serviceWorker.addEventListener('controllerchange', () => {
         if (reloading) return;
+        // The first controllerchange is the initial install taking control;
+        // later ones are updates and need a reload to pick up the new shell.
+        if (!controlled) {
+          controlled = true;
+          return;
+        }
         reloading = true;
         window.location.reload();
       });
@@ -114,18 +121,36 @@ export function handleLaunchParams() {
   return action;
 }
 
-const SHARE_CACHE = 'vtow-share';
 const SHARE_AUDIO_KEY = '/__vtow_shared_audio__';
 const SHARE_TEXT_KEY = '/__vtow_shared_text__';
+
+function shareCacheName() {
+  const base = new URL('./', window.location.href);
+  const scopeKey = base.pathname === '/' ? 'root' : base.pathname.replace(/^\/+|\/+$/g, '');
+  return `vtow-share::${scopeKey}`;
+}
+
+/** Removes share/error markers so a refresh never replays an old payload. */
+function clearShareParams() {
+  try {
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has('share')) return;
+    url.searchParams.delete('share');
+    window.history.replaceState({}, '', url.toString());
+  } catch {
+    /* ignore malformed URLs */
+  }
+}
 
 /**
  * Retrieves (and removes) a payload that another app shared with this one.
  * The service worker stores it while handling the POST share request.
  */
 export async function consumeSharedPayload() {
+  clearShareParams();
   if (!('caches' in window)) return null;
   try {
-    const cache = await caches.open(SHARE_CACHE);
+    const cache = await caches.open(shareCacheName());
     const [audioResponse, textResponse] = await Promise.all([
       cache.match(SHARE_AUDIO_KEY),
       cache.match(SHARE_TEXT_KEY),
@@ -134,6 +159,7 @@ export async function consumeSharedPayload() {
     const text = textResponse ? await textResponse.text() : '';
     await cache.delete(SHARE_AUDIO_KEY);
     await cache.delete(SHARE_TEXT_KEY);
+    await caches.delete('vtow-share').catch(() => {});
     if (!blob && !text) return null;
     return { blob, text };
   } catch (err) {
@@ -160,11 +186,11 @@ export function watchLaunchQueue(onFiles) {
         for (const handle of params.files) {
           files.push(await handle.getFile());
         }
-        if (files.length) onFiles(files[0]);
+        if (files.length) await onFiles(files, null);
         return;
       }
       if (params?.targetURL) {
-        onFiles(null, params.targetURL);
+        await onFiles(null, params.targetURL);
       }
     } catch (err) {
       console.warn('launchQueue 处理失败:', err);

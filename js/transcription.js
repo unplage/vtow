@@ -18,6 +18,7 @@ const pendingStatus = new Map();
 const pendingClear = new Map();
 
 let loadPromise = null;
+let loadRequestId = 0;
 let loadResolve = null;
 let loadReject = null;
 let cloudController = null;
@@ -62,7 +63,13 @@ function settleLoad(err) {
 function ensureWorker() {
   if (worker) return worker;
 
-  worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+  try {
+    worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+  } catch (err) {
+    console.error('Worker creation failed:', err);
+    worker = null;
+    return null;
+  }
 
   worker.addEventListener('message', (event) => {
     const msg = event.data || {};
@@ -80,11 +87,18 @@ function ensureWorker() {
         emit('model:file', { file: msg.file });
         break;
       case 'loaded':
+        if (msg.requestId && msg.requestId !== loadRequestId) break;
         workerReady = true;
         readyModelId = msg.modelId;
         loadFailed = false;
         settleLoad(null);
         emit('model:loaded', { modelId: msg.modelId });
+        break;
+      case 'unloaded':
+        workerReady = false;
+        readyModelId = null;
+        loadFailed = false;
+        emit('model:unloaded', {});
         break;
       case 'download-progress':
         emit('model:download-progress', { url: msg.url, loaded: msg.loaded, total: msg.total });
@@ -114,6 +128,7 @@ function ensureWorker() {
         if (msg.id) {
           emit('transcribe:error', { message: msg.message, id: msg.id });
         } else {
+          if (msg.requestId && msg.requestId !== loadRequestId) break;
           loadFailed = true;
           workerReady = false;
           readyModelId = null;
@@ -162,6 +177,10 @@ function ensureWorker() {
  */
 export function loadModel(modelId) {
   const w = ensureWorker();
+  if (!w) {
+    loadFailed = true;
+    return Promise.reject(makeError('worker-crash', 'worker-crash'));
+  }
   workerReady = false;
   readyModelId = null;
   loadFailed = false;
@@ -179,8 +198,9 @@ export function loadModel(modelId) {
     loadReject = reject;
   });
   loadPromise = promise;
+  const requestId = ++loadRequestId;
   try {
-    w.postMessage({ type: 'load', modelId });
+    w.postMessage({ type: 'load', modelId, requestId });
   } catch (err) {
     settleLoad(makeError(err?.message || 'worker-crash', 'worker-crash'));
   }
@@ -220,6 +240,7 @@ export function transcribe(audioData, language, options = {}) {
   }
 
   const w = ensureWorker();
+  if (!w) return Promise.reject(makeError('worker-crash', 'worker-crash'));
   if (!workerReady) {
     return Promise.reject(makeError('model-not-ready', 'model-not-ready'));
   }
@@ -241,6 +262,11 @@ export function transcribe(audioData, language, options = {}) {
     const timer = setTimeout(() => {
       if (settled) return;
       cleanup();
+      try {
+        w.postMessage({ type: 'cancel', ids: [id] });
+      } catch {
+        /* worker is gone */
+      }
       reject(makeError('timeout', 'timeout'));
     }, timeout);
 
@@ -279,15 +305,30 @@ export function abortTranscription() {
     cloudController.abort();
     cloudController = null;
   }
+  const ids = Array.from(pendingLocal.keys());
   const err = makeError('aborted', 'aborted');
   for (const reject of Array.from(pendingLocal.values())) reject(err);
   pendingLocal.clear();
-  if (worker) worker.postMessage({ type: 'cancel' });
+  if (worker && ids.length) {
+    try {
+      worker.postMessage({ type: 'cancel', ids });
+    } catch {
+      /* ignore */
+    }
+  }
 }
 
 /** Cancels an in-flight model download/load. */
 export function abortModelLoad() {
-  if (worker) worker.postMessage({ type: 'abort-load' });
+  if (!loadPromise) return;
+  loadRequestId += 1;
+  if (worker) {
+    try {
+      worker.postMessage({ type: 'abort-load' });
+    } catch {
+      /* ignore */
+    }
+  }
   workerReady = false;
   readyModelId = null;
   const err = makeError('aborted', 'aborted');
@@ -297,6 +338,7 @@ export function abortModelLoad() {
 /** Queries the persistent model cache; resolves to `null` if unavailable. */
 export function checkModelCache(modelId) {
   const w = ensureWorker();
+  if (!w) return Promise.resolve(null);
   const requestId = ++messageId;
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
@@ -325,6 +367,7 @@ export function checkModelCache(modelId) {
  */
 export function clearModelCache(modelId, { all = false } = {}) {
   const w = ensureWorker();
+  if (!w) return Promise.reject(makeError('worker-crash', 'worker-crash'));
   const requestId = ++messageId;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {

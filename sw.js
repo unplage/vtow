@@ -2,16 +2,15 @@
  * Service worker.
  *
  * Caching strategy
- *   - navigation: network-first, falling back to the cached shell and then
- *     to a styled offline page;
- *   - static assets: stale-while-revalidate, so a new build is picked up in
- *     the background instead of leaving the user with a new HTML document
- *     paired with stale JavaScript;
+ *   - navigation + static assets: cache-first from the versioned cache, so a
+ *     document and its scripts are never paired across versions; a new build
+ *     arrives only after the user activates the waiting service worker;
+ *   - offline fallback: cached shell, then a styled offline page;
  *   - vendored engine files: cache-first (they are immutable and large).
  */
 
 const BASE_PATH = self.location.pathname.replace(/[^/]+$/, '');
-const VERSION = 'v2.1.0';
+const VERSION = 'v2.2.0';
 
 /** Identifies this app's cache scope, so sibling PWAs on the same origin are
  *  never touched. */
@@ -26,7 +25,6 @@ const PRECACHE_URLS = [
   'index.html',
   'offline.html',
   'manifest.json',
-  'clear.html',
   'css/style.css',
   'js/app.js',
   'js/config.js',
@@ -84,18 +82,15 @@ self.addEventListener('install', (event) => {
     (async () => {
       const cache = await caches.open(CACHE_NAME);
       const urls = [...PRECACHE_URLS, ...VENDOR_URLS].map(toAbsolute);
-      // Fetch individually so one failure does not abort the whole precache.
-      await Promise.allSettled(
+      // A partial cache would pair a new shell with missing scripts. Fail the
+      // install instead and keep the previous complete version active.
+      await Promise.all(
         urls.map(async (url) => {
-          try {
-            const response = await fetch(url, { cache: 'reload' });
-            if (response.ok) await cache.put(url, response);
-          } catch (err) {
-            console.warn('[sw] precache skipped', url, err);
-          }
+          const response = await fetch(url, { cache: 'reload' });
+          if (!response.ok) throw new Error(`precache failed: ${url} (${response.status})`);
+          await cache.put(url, response);
         })
       );
-      await self.skipWaiting();
     })()
   );
 });
@@ -135,9 +130,9 @@ self.addEventListener('message', (event) => {
 /* ------------------------------------------------------------------ */
 
 const SHARE_TARGET_PATH = `${BASE_PATH}share-target`;
-/** Dedicated cache so the app can find shared payloads without knowing the
- *  versioned cache name. */
-const SHARE_CACHE = 'vtow-share';
+/** Dedicated cache, scoped per app, so shared payloads cannot leak between
+ *  sibling PWAs on the same origin. */
+const SHARE_CACHE = `vtow-share::${SCOPE_KEY}`;
 const SHARE_AUDIO_KEY = '/__vtow_shared_audio__';
 const SHARE_TEXT_KEY = '/__vtow_shared_text__';
 
@@ -148,6 +143,8 @@ const SHARE_TEXT_KEY = '/__vtow_shared_text__';
 async function handleShareTarget(request) {
   const cache = await caches.open(SHARE_CACHE);
   try {
+    await cache.delete(SHARE_AUDIO_KEY);
+    await cache.delete(SHARE_TEXT_KEY);
     const form = await request.formData();
     const file = form.get('audio') || form.get('files');
     if (file && typeof file.size === 'number' && file.size > 0) {
@@ -158,22 +155,26 @@ async function handleShareTarget(request) {
         })
       );
     }
-    const text = form.get('text');
+    const text = form.get('text') || form.get('title');
     if (text) await cache.put(SHARE_TEXT_KEY, new Response(String(text)));
     return Response.redirect(new URL('./?share=1', self.registration.scope), 303);
   } catch (err) {
     console.warn('[sw] share target failed:', err);
+    await cache.delete(SHARE_AUDIO_KEY).catch(() => {});
+    await cache.delete(SHARE_TEXT_KEY).catch(() => {});
     return Response.redirect(new URL('./?share=error', self.registration.scope), 303);
   }
 }
 
-async function networkFirst(request, preloadPromise) {
+async function cacheFirstNavigation(request, preloadPromise) {
   const cache = await caches.open(CACHE_NAME);
+  const cached = await cache.match(request, { ignoreSearch: true });
+  if (cached) return cached;
   try {
     if (preloadPromise) {
       try {
         const preload = await preloadPromise;
-        if (preload) {
+        if (preload && preload.ok) {
           cache.put(request, preload.clone()).catch(() => {});
           return preload;
         }
@@ -184,9 +185,7 @@ async function networkFirst(request, preloadPromise) {
     const response = await fetch(request);
     if (response && response.ok) cache.put(request, response.clone()).catch(() => {});
     return response;
-  } catch (err) {
-    const cached = await cache.match(request, { ignoreSearch: true });
-    if (cached) return cached;
+  } catch {
     const shell = await cache.match(toAbsolute('index.html'));
     if (shell) return shell;
     const offline = await cache.match(toAbsolute('offline.html'));
@@ -197,18 +196,6 @@ async function networkFirst(request, preloadPromise) {
       { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
     );
   }
-}
-
-async function staleWhileRevalidate(request) {
-  const cache = await caches.open(CACHE_NAME);
-  const cached = await cache.match(request);
-  const network = fetch(request)
-    .then((response) => {
-      if (response && response.ok) cache.put(request, response.clone()).catch(() => {});
-      return response;
-    })
-    .catch(() => null);
-  return cached || (await network) || new Response('', { status: 504 });
 }
 
 async function cacheFirst(request) {
@@ -235,7 +222,10 @@ self.addEventListener('fetch', (event) => {
   }
   if (url.origin !== self.location.origin) return;
 
-  if (request.method === 'POST' && url.pathname === SHARE_TARGET_PATH) {
+  if (
+    request.method === 'POST' &&
+    (url.pathname === SHARE_TARGET_PATH || url.pathname === `${SHARE_TARGET_PATH}/`)
+  ) {
     event.respondWith(handleShareTarget(request));
     return;
   }
@@ -243,7 +233,7 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
 
   if (request.mode === 'navigate') {
-    event.respondWith(networkFirst(request, event.preloadResponse));
+    event.respondWith(cacheFirstNavigation(request, event.preloadResponse));
     return;
   }
 
@@ -252,7 +242,12 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  if (url.pathname.endsWith('/manifest.json')) {
+    event.respondWith(cacheFirst(request));
+    return;
+  }
+
   if (isStaticResource(url)) {
-    event.respondWith(staleWhileRevalidate(request));
+    event.respondWith(cacheFirst(request));
   }
 });

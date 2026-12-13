@@ -36,7 +36,8 @@ function normaliseBase(apiBase) {
   } catch {
     throw codeError('invalid-api-base', 'invalid-api-base');
   }
-  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname.toLowerCase());
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && local)) {
     throw codeError('invalid-api-base', 'invalid-api-base');
   }
   return trimmed;
@@ -113,6 +114,53 @@ function mapFetchError(err, request) {
   return err;
 }
 
+
+function waitForRetry(ms, request) {
+  return new Promise((resolve) => {
+    let timer = null;
+    const done = () => {
+      if (timer) clearTimeout(timer);
+      request.signal.removeEventListener('abort', done);
+      resolve();
+    };
+    timer = setTimeout(done, ms);
+    request.signal.addEventListener('abort', done, { once: true });
+  });
+}
+
+function retryAfterMs(response) {
+  const value = response.headers.get('retry-after');
+  if (!value) return 0;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds)) return Math.max(0, Math.min(10000, seconds * 1000));
+  const at = Date.parse(value);
+  return Number.isFinite(at) ? Math.max(0, Math.min(10000, at - Date.now())) : 0;
+}
+
+/** Retries transient network/429/5xx failures; aborts stop retries at once. */
+async function fetchWithRetry(url, init, request, attempts = 2) {
+  let lastError = null;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    if (request.signal.aborted) {
+      throw request.externallyAborted()
+        ? codeError('aborted', 'aborted')
+        : codeError('timeout', 'timeout');
+    }
+    try {
+      const response = await fetch(url, { ...init, signal: request.signal });
+      const retryable = response.status === 429 || response.status >= 500;
+      if (!retryable || attempt === attempts) return response;
+      const wait = retryAfterMs(response) || 400 * attempt;
+      try { await response.body?.cancel(); } catch { /* ignore */ }
+      await waitForRetry(wait, request);
+    } catch (err) {
+      lastError = err;
+      if (err.name === 'AbortError' || attempt === attempts) throw err;
+      await waitForRetry(400 * attempt, request);
+    }
+  }
+  throw lastError || codeError('network', 'network');
+}
 /** Sends the audio to a chat-completions style endpoint. */
 async function transcribeChat(audioData, cfg, timeout, signal) {
   const wav = encodeWav(audioData, AUDIO.sampleRate);
@@ -141,15 +189,14 @@ async function transcribeChat(audioData, cfg, timeout, signal) {
 
   const request = makeRequestController(timeout, signal);
   try {
-    const response = await fetch(`${cfg.apiBase}/chat/completions`, {
+    const response = await fetchWithRetry(`${cfg.apiBase}/chat/completions`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${cfg.apiKey}`,
       },
       body: JSON.stringify(body),
-      signal: request.signal,
-    });
+    }, request);
 
     if (!response.ok) await raiseHttpError(response, 'cloud');
 
@@ -184,12 +231,11 @@ async function transcribeTranscriptions(audioData, cfg, timeout, signal, languag
 
   const request = makeRequestController(timeout, signal);
   try {
-    const response = await fetch(`${cfg.apiBase}/audio/transcriptions`, {
+    const response = await fetchWithRetry(`${cfg.apiBase}/audio/transcriptions`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${cfg.apiKey}` },
       body: form,
-      signal: request.signal,
-    });
+    }, request);
 
     if (!response.ok) await raiseHttpError(response, 'cloud');
 

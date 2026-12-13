@@ -3,11 +3,14 @@
  * and runtime constants. Single source of truth for the whole app.
  */
 
-export const APP_VERSION = '2.1.0';
+export const APP_VERSION = '2.2.0';
 
 /** localStorage keys (namespaced, stable across releases). */
 export const STORAGE_KEYS = {
+  /** Legacy shared UI/content language key, read during migration only. */
   lang: 'vtw-lang',
+  uiLang: 'vtw-ui-lang',
+  contentLang: 'vtw-content-lang',
   theme: 'vtw-theme',
   mode: 'vtw-mode',
   provider: 'vtw-provider',
@@ -23,9 +26,12 @@ export const STORAGE_KEYS = {
  *  history list can be rendered without loading megabytes of audio. */
 export const DB = {
   name: 'vtow-db',
-  version: 3,
+  version: 4,
   meta: 'recordings',   // transcript metadata + segments
   blobs: 'audioBlobs',  // Blob audio payloads, keyed by recording id
+  sessions: 'recordingSessions',
+  chunks: 'sessionChunks',
+  app: 'appMeta',
 };
 
 /** Audio pipeline constants. */
@@ -48,8 +54,14 @@ export const AUDIO = {
   maxUploadBytes: 200 * 1024 * 1024,
   /** Cloud providers cap a single request body at 10 MB. */
   maxCloudBytes: 10 * 1024 * 1024,
-  /** Refuse to decode absurdly long files (seconds). */
-  maxDurationSec: 4 * 60 * 60,
+  /** Refuse to decode absurdly long files (seconds). 2h mono 16k is ~460 MB. */
+  maxDurationSec: 2 * 60 * 60,
+  /** Max audio waiting for live transcription; older audio is dropped. */
+  maxPendingSec: 45,
+  /** Compressed recording bitrate (Opus). */
+  recordingBitsPerSecond: 32000,
+  /** Treat an unfinished session as crashed after this idle time. */
+  sessionRecoverAfterMs: 15000,
 };
 
 /** Local Whisper models. `local: true` means the weights ship with the app and

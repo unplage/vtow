@@ -11,13 +11,15 @@
 
 | 功能 | 说明 |
 |------|------|
-| **实时录音转写** | AudioWorklet 直接采集 16 kHz PCM，3–15 秒按停顿切窗增量推理，复杂度 O(n) |
-| **文件上传转写** | 拖拽/选择音频 → 按 30 秒无重叠分块，任意时长 |
+| **实时录音转写** | AudioWorklet 直接采集 16 kHz PCM，3–15 秒按停顿切窗增量推理，复杂度 O(n)；录音分块边录边落盘 |
+| **文件上传转写** | 拖拽/选择音频（最长 2 小时）→ 按 30 秒无重叠分块，支持取消、重试、进度与预计剩余时间 |
+| **中断恢复** | 录音中崩溃/关页后，下次启动自动恢复已写入的音频分块与已识别文本 |
 | **双模式切换** | 本地离线推理 / 云端多服务商 ASR |
 | **四档本地模型** | Tiny / Base / Small / Turbo（后两者按需下载并缓存） |
 | **三档云端服务商** | MiMo、SiliconFlow、自定义 OpenAI 兼容接口 |
 | **多格式导出** | TXT / SRT / VTT / JSON / 原始音频，单条与全量 |
-| **历史管理** | 全文搜索、分页、内联编辑、批量删除 |
+| **历史管理** | 全文搜索、分页、内联编辑、批量删除、音频缺失降级 |
+| **双语界面** | 界面语言（中/英）与识别语言分离设置 |
 | **PWA 能力** | 安装到桌面、离线运行、分享目标、文件关联、快捷方式、主题化图标 |
 | **可访问性** | 键盘可达、读屏播报、44px 触控目标、安全区适配、减少动效 |
 | **无外部依赖** | 推理引擎、图标、字体全部自托管，离线可用 |
@@ -70,8 +72,8 @@
 - **推理**：[Transformers.js v3.7.5](https://huggingface.co/docs/transformers.js) + ONNX Runtime Web 1.22（WASM）
 - **模型**：[Xenova Whisper ONNX 量化版](https://huggingface.co/models?library=onnx&sort=downloads&search=whisper)，`dtype: q8` / `device: wasm` 固定
 - **音频**：AudioWorklet 采集 → biquad 低通 + 线性重采样 → 16 kHz 单声道 PCM
-- **存储**：IndexedDB（元数据与音频分表；模型 4 MB 分块缓存，支持 Range 断点续传与 `storage.persist()`）
-- **PWA**：Service Worker（network-first 导航 / stale-while-revalidate 静态资源 / cache-first 引擎文件）
+- **存储**：IndexedDB `vtow-db` v4（元数据、音频分表；录音会话与分块用于崩溃恢复；模型 4 MB 分块缓存，支持 Range 断点续传与 `storage.persist()`）
+- **PWA**：Service Worker（版本化 cache-first 外壳与静态资源 / cache-first 引擎文件；新版本由用户确认后激活）
 
 ---
 
@@ -83,7 +85,6 @@ vtow/
 ├── offline.html            # 离线兜底页
 ├── manifest.json           # PWA 清单
 ├── sw.js                   # Service Worker
-├── clear.html              # 缓存/数据库清理工具
 ├── css/style.css           # 样式（亮/暗/系统主题、无障碍、安全区）
 ├── icons/                  # PWA 图标（any / maskable / monochrome / apple / favicon）
 ├── js/
@@ -99,7 +100,7 @@ vtow/
 │   ├── transcription.js    # 本地/云端转写门面
 │   ├── worker.js           # 本地推理 Worker（Web Worker）
 │   ├── cloud.js            # 云端 ASR 客户端
-│   ├── storage.js          # IndexedDB（recordings + audioBlobs 分表）
+│   ├── storage.js          # IndexedDB v4（recordings/audioBlobs/sessions/chunks/appMeta）
 │   └── history.js          # 历史列表、搜索、分页、导出
 ├── models/Xenova/          # 本地 Whisper 权重（tiny / base）
 ├── tools/                  # 构建工具（仅维护 vendor/ 时需要）
@@ -132,7 +133,7 @@ python3 -m http.server 8080
 # 打开 http://localhost:8080/
 ```
 
-> 必须通过 HTTP 访问；`file://` 下 Service Worker 与 Worker 不可用。
+> 通过 HTTPS 或 `http://localhost` 访问；`file://` 下 Service Worker、Worker 与录音不可用。
 
 ---
 
@@ -146,11 +147,15 @@ python3 -m http.server 8080
 4. 实时查看带时间戳的转写
 5. 点击「停止」——**即使没有识别到语音，录音也会被保存**
 
+> 录音期间音频分块与转写进度会持续写入 IndexedDB；若页面崩溃或被关闭，下次启动会恢复为带 `interrupted` 标记的记录。多个标签页同时录音会被 Web Locks 阻止（不支持时退化为时间阈值判断）。
+
 ### 文件上传转写
 
 1. 点击上传区或直接拖入音频文件
-2. 自动按 30 秒分块处理（无重叠，无重复文本）
+2. 自动按 30 秒分块处理（无重叠，无重复文本；最长 2 小时）
 3. 也可以从系统「分享」菜单把音频发送到本应用
+
+> 上传过程中可点击「取消上传」。取消或失败时会保留已识别的分块结果，并标记为未完成。ONNX 推理本身无法强行中断，取消只保证不再采用迟到结果。
 
 > 清除模型缓存会删除所有已缓存模型（含随应用分发的 Tiny / Base）；转写历史与录音不受影响，但离线使用本地模型前需重新联网缓存。
 
@@ -177,7 +182,7 @@ python3 -m http.server 8080
 
 Chrome / Edge 90+ · Safari 16.4+ · Firefox 110+
 
-> 录音需要 `MediaRecorder` + `getUserMedia` + `AudioWorklet`，要求 HTTPS 或 localhost。
+> 录音需要 `MediaRecorder` + `getUserMedia` + `AudioWorklet`，要求 HTTPS 或 localhost。多标签页录音锁依赖 Web Locks（不支持时使用 15 秒空闲阈值）。上传/录音期间识别语言、模式、模型与云端配置会被锁定，避免半途切换。
 
 ---
 

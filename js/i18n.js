@@ -3,6 +3,7 @@
  * UI can be fully translated; no literals are hard-coded in components.
  */
 import { STORAGE_KEYS } from './config.js';
+import { safeStorage } from './util.js';
 
 export const STRINGS = {
   'zh-CN': {
@@ -42,7 +43,7 @@ export const STRINGS = {
 
     // Upload
     uploadHint: '点击或拖拽上传音频文件',
-    uploadFormats: '支持 mp3 / wav / m4a / webm / ogg / flac',
+    uploadFormats: '支持 mp3 / wav / m4a / webm / ogg / flac / opus / aac / mp4 / 3gp / amr / wma',
     uploadTooLarge: '文件过大（上限 {size}）',
     uploadUnsupported: '不支持的文件格式',
     uploadDecoding: '解码音频…',
@@ -50,10 +51,16 @@ export const STRINGS = {
     uploadProgress: '处理 {current}/{total}…',
     uploadDone: '识别完成',
     uploadFailed: '识别失败：{message}',
+    uploadCancel: '取消上传',
+    uploadCancelled: '已取消上传',
+    uploadRetry: '转写失败，正在重试（{attempt}/{total}）…',
+    uploadEta: '预计剩余 {time}',
 
     // Models
     modelSelect: '模型',
     languageSelect: '识别语言',
+    uiLanguage: '界面语言',
+    statusFinalizing: '正在完成录音',
     modelReady: '模型已就绪',
     modelLoading: '模型加载中',
     modelIdle: '模型未加载，开始录音或上传时自动加载',
@@ -97,6 +104,10 @@ export const STRINGS = {
     liveEmpty: '尚未识别到语音',
     liveSaved: '已保存到历史记录',
     liveSaveFailed: '保存失败：{message}',
+    audioNotSaved: '文本已保存，但音频保存失败：{message}',
+    audioBacklogDropped: '转写积压过多，已跳过 {duration} 音频',
+    interruptedRecording: '未完成的录音（已恢复音频）',
+    recoveredRecordings: '已恢复 {count} 条未完成录音',
 
     // History
     historyTitle: '历史记录',
@@ -124,6 +135,7 @@ export const STRINGS = {
     sourceMic: '实时录音',
     sourceUpload: '文件上传',
     noText: '无文本',
+    audioUnavailable: '音频不可用',
     recordCount: '{count} 条记录',
 
     // Shortcuts
@@ -143,6 +155,7 @@ export const STRINGS = {
     // Errors / misc
     micDenied: '无法访问麦克风：{message}',
     micUnsupported: '当前浏览器不支持录音',
+    recordingInAnotherTab: '另一个标签页正在录音，请先在那里停止',
     noSpeech: '（未识别到语音）',
     transcribeFailed: '转写失败：{message}',
     transcribeTimeout: '转写超时',
@@ -154,11 +167,14 @@ export const STRINGS = {
     transcriptionMode: '转写模式',
     cloudConfig: '云端配置',
     localModels: '本地模型',
-    apiBaseInvalid: '接口地址无效（需要 http/https URL）',
+    apiBaseInvalid: '接口地址无效（需要完整 URL）',
+    apiBaseInsecure: '接口地址必须使用 HTTPS（localhost 除外）',
+    configLocked: '录音或上传期间不能修改识别设置',
     genericError: '出错了：{message}',
     copyFailed: '复制失败',
     shareUnsupported: '当前浏览器不支持分享',
     shareTextUnsupported: '暂不支持直接分享纯文本',
+    shareTextSaved: '已保存分享的文本',
     shareTitle: '语音转写',
     shareText: '转写结果',
   },
@@ -196,7 +212,7 @@ export const STRINGS = {
     btnCancel: 'Cancel',
 
     uploadHint: 'Click or drop an audio file here',
-    uploadFormats: 'Supports mp3 / wav / m4a / webm / ogg / flac',
+    uploadFormats: 'Supports mp3 / wav / m4a / webm / ogg / flac / opus / aac / mp4 / 3gp / amr / wma',
     uploadTooLarge: 'File is too large (max {size})',
     uploadUnsupported: 'Unsupported file format',
     uploadDecoding: 'Decoding audio…',
@@ -204,9 +220,15 @@ export const STRINGS = {
     uploadProgress: 'Processing {current}/{total}…',
     uploadDone: 'Transcription complete',
     uploadFailed: 'Transcription failed: {message}',
+    uploadCancel: 'Cancel upload',
+    uploadCancelled: 'Upload cancelled',
+    uploadRetry: 'Transcription failed, retrying ({attempt}/{total})…',
+    uploadEta: '{time} remaining',
 
     modelSelect: 'Model',
     languageSelect: 'Recognition language',
+    uiLanguage: 'Interface language',
+    statusFinalizing: 'Finishing recording',
     modelReady: 'Model ready',
     modelLoading: 'Loading model',
     modelIdle: 'Model not loaded yet — it loads when you start recording or upload a file',
@@ -248,6 +270,10 @@ export const STRINGS = {
     liveEmpty: 'No speech detected yet',
     liveSaved: 'Saved to history',
     liveSaveFailed: 'Could not save: {message}',
+    audioNotSaved: 'Transcript saved, but audio could not be saved: {message}',
+    audioBacklogDropped: 'Transcription fell behind; skipped {duration} of audio',
+    interruptedRecording: 'Interrupted recording (audio recovered)',
+    recoveredRecordings: 'Recovered {count} interrupted recording(s)',
 
     historyTitle: 'History',
     searchPlaceholder: 'Search transcripts…',
@@ -274,6 +300,7 @@ export const STRINGS = {
     sourceMic: 'Live recording',
     sourceUpload: 'File upload',
     noText: 'No text',
+    audioUnavailable: 'Audio unavailable',
     recordCount: '{count} records',
 
     shortcutStart: 'Space start/stop',
@@ -290,6 +317,7 @@ export const STRINGS = {
 
     micDenied: 'Cannot access the microphone: {message}',
     micUnsupported: 'Recording is not supported in this browser',
+    recordingInAnotherTab: 'Recording is already running in another tab',
     noSpeech: '(no speech recognised)',
     transcribeFailed: 'Transcription failed: {message}',
     transcribeTimeout: 'Transcription timed out',
@@ -301,11 +329,14 @@ export const STRINGS = {
     transcriptionMode: 'Transcription mode',
     cloudConfig: 'Cloud configuration',
     localModels: 'Local models',
-    apiBaseInvalid: 'Invalid base URL (http/https required)',
+    apiBaseInvalid: 'Invalid base URL (full URL required)',
+    apiBaseInsecure: 'The base URL must use HTTPS (localhost excepted)',
+    configLocked: 'Recognition settings cannot be changed while recording or uploading',
     genericError: 'Something went wrong: {message}',
     copyFailed: 'Copy failed',
     shareUnsupported: 'Sharing is not supported in this browser',
     shareTextUnsupported: 'Sharing plain text is not supported yet',
+    shareTextSaved: 'Shared text saved',
     shareTitle: 'Speech to text',
     shareText: 'Transcript',
   },
@@ -313,8 +344,19 @@ export const STRINGS = {
 
 const FALLBACK_LANG = 'zh-CN';
 
-let currentLang = normalize(localStorage.getItem(STORAGE_KEYS.lang) || 'auto');
+const legacyLang = safeStorage.getItem(STORAGE_KEYS.lang);
+let currentLang = normalize(safeStorage.getItem(STORAGE_KEYS.uiLang) || legacyLang || 'auto');
+let currentContentLang = normalizeContent(
+  safeStorage.getItem(STORAGE_KEYS.contentLang) || legacyLang || 'auto'
+);
 const listeners = new Set();
+
+if (!safeStorage.getItem(STORAGE_KEYS.uiLang) && legacyLang) {
+  safeStorage.setItem(STORAGE_KEYS.uiLang, legacyLang);
+}
+if (!safeStorage.getItem(STORAGE_KEYS.contentLang) && legacyLang) {
+  safeStorage.setItem(STORAGE_KEYS.contentLang, legacyLang);
+}
 
 function normalize(lang) {
   if (lang === 'zh-CN' || lang === 'en-US') return lang;
@@ -323,20 +365,30 @@ function normalize(lang) {
   return browser.startsWith('en') ? 'en-US' : FALLBACK_LANG;
 }
 
+function normalizeContent(lang) {
+  return lang === 'zh-CN' || lang === 'en-US' ? lang : 'auto';
+}
+
 export function getLang() {
   return currentLang;
 }
 
 /** The language the *content* is transcribed in (may be 'auto'). */
 export function getContentLang() {
-  return localStorage.getItem(STORAGE_KEYS.lang) || 'auto';
+  return currentContentLang;
 }
 
 export function setLang(lang) {
   currentLang = normalize(lang);
-  localStorage.setItem(STORAGE_KEYS.lang, lang);
+  safeStorage.setItem(STORAGE_KEYS.uiLang, lang);
   document.documentElement.lang = currentLang === 'en-US' ? 'en' : 'zh-CN';
   listeners.forEach((fn) => fn(currentLang));
+}
+
+/** Changes only the transcription language, not the interface language. */
+export function setContentLang(lang) {
+  currentContentLang = normalizeContent(lang);
+  safeStorage.setItem(STORAGE_KEYS.contentLang, currentContentLang);
 }
 
 export function onLangChange(fn) {

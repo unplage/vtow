@@ -54,6 +54,7 @@
                     <button type="button" class="icon-btn" id="installBtn" hidden data-i18n-attr="title:installApp,aria-label:installApp" title="安装应用" aria-label="安装应用">
                         <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
                     </button>
+                    <button type="button" class="icon-btn" id="uiLangToggle" data-i18n-attr="title:uiLanguage,aria-label:uiLanguage" title="界面语言" aria-label="界面语言">EN</button>
                     <button type="button" class="icon-btn" id="themeToggle" data-i18n-attr="title:themeToggle,aria-label:themeToggle" title="切换主题" aria-label="切换主题">🌙</button>
                 </div>
             </div>
@@ -138,11 +139,12 @@
                  data-i18n-attr="aria-label:uploadHint" aria-label="点击或拖拽上传音频文件">
                 <svg class="icon icon-lg" aria-hidden="true"><use href="#i-upload"></use></svg>
                 <p data-i18n="uploadHint">点击或拖拽上传音频文件</p>
-                <p class="small" data-i18n="uploadFormats">支持 mp3 / wav / m4a / webm / ogg / flac</p>
+                <p class="small" data-i18n="uploadFormats">支持 mp3 / wav / m4a / webm / ogg / flac / opus / aac / mp4 / 3gp / amr / wma</p>
                 <div id="uploadProgress" class="progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100">
                     <div id="uploadProgressFill" class="progress-fill"></div>
                 </div>
-                <input type="file" id="fileInput" accept="audio/*,.webm,.mp3,.wav,.m4a,.ogg,.flac,.opus,.aac">
+                <button type="button" id="uploadCancelBtn" class="link-btn hidden" data-i18n="uploadCancel">取消上传</button>
+                <input type="file" id="fileInput" accept="audio/*,.mp3,.wav,.m4a,.webm,.ogg,.flac,.opus,.aac,.mp4,.3gp,.amr,.wma">
             </div>
 
             <div class="shortcut-bar" aria-hidden="true">

@@ -1,5 +1,58 @@
 /** Small, dependency-free helpers shared across modules. */
 
+/** localStorage can throw in private modes or when storage is disabled. */
+export const safeStorage = {
+  getItem(key) {
+    try {
+      return localStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  },
+  setItem(key, value) {
+    try {
+      localStorage.setItem(key, value);
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  removeItem(key) {
+    try {
+      localStorage.removeItem(key);
+      return true;
+    } catch {
+      return false;
+    }
+  },
+};
+
+const MIME_EXTENSIONS = {
+  'audio/webm': 'webm',
+  'video/webm': 'webm',
+  'audio/ogg': 'ogg',
+  'audio/opus': 'opus',
+  'audio/mpeg': 'mp3',
+  'audio/mp3': 'mp3',
+  'audio/wav': 'wav',
+  'audio/x-wav': 'wav',
+  'audio/mp4': 'm4a',
+  'audio/x-m4a': 'm4a',
+  'audio/aac': 'aac',
+  'audio/flac': 'flac',
+  'audio/x-flac': 'flac',
+  'audio/amr': 'amr',
+  'audio/3gpp': '3gp',
+  'video/mp4': 'mp4',
+};
+
+/** File extension for a Blob/MIME type, without the leading dot. */
+export function extensionForMime(mime, fallback = 'bin') {
+  if (!mime) return fallback;
+  const base = String(mime).split(';')[0].trim().toLowerCase();
+  return MIME_EXTENSIONS[base] || fallback;
+}
+
 const ESCAPE_MAP = {
   '&': '&amp;',
   '<': '&lt;',

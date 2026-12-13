@@ -57,6 +57,11 @@
   padding: 0;
 }
 
+.hidden,
+[hidden] {
+  display: none !important;
+}
+
 html {
   -webkit-text-size-adjust: 100%;
 }

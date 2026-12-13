@@ -3,12 +3,12 @@
  */
 import { STORAGE_KEYS } from './config.js';
 import { t, applyTranslations } from './i18n.js';
-import { escapeHtml } from './util.js';
+import { escapeHtml, safeStorage } from './util.js';
 
 const THEME_KEY = STORAGE_KEYS.theme;
 
 /** 'light' | 'dark' | 'system' */
-let themePref = localStorage.getItem(THEME_KEY) || 'system';
+let themePref = safeStorage.getItem(THEME_KEY) || 'system';
 let mediaQuery = null;
 
 const themeListeners = new Set();
@@ -28,7 +28,7 @@ export function getEffectiveTheme() {
 
 export function setThemePreference(pref) {
   themePref = pref;
-  localStorage.setItem(THEME_KEY, pref);
+  safeStorage.setItem(THEME_KEY, pref);
   applyTheme();
 }
 

@@ -59,7 +59,7 @@
       "files": [
         {
           "name": "audio",
-          "accept": ["audio/*", ".mp3", ".wav", ".m4a", ".webm", ".ogg", ".flac", ".opus"]
+          "accept": ["audio/*", ".mp3", ".wav", ".m4a", ".webm", ".ogg", ".flac", ".opus", ".aac", ".mp4", ".3gp", ".amr", ".wma"]
         }
       ]
     }
@@ -68,7 +68,7 @@
     {
       "action": "./",
       "accept": {
-        "audio/*": [".mp3", ".wav", ".m4a", ".webm", ".ogg", ".flac", ".opus", ".aac"]
+        "audio/*": [".mp3", ".wav", ".m4a", ".webm", ".ogg", ".flac", ".opus", ".aac", ".mp4", ".3gp", ".amr", ".wma"]
       },
       "icons": [
         { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" }

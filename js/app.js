@@ -12,10 +12,32 @@ import {
   getProvider,
   getModel,
 } from './config.js';
-import { t, setLang, onLangChange, applyTranslations, getContentLang } from './i18n.js';
-import { escapeHtml, computeRms, formatDuration, formatBytes, icon } from './util.js';
-import { Recorder } from './recorder.js';
-import { decodeAudioFile, splitAudioChunks, validateAudioFile, ACCEPTED_EXTENSIONS } from './uploader.js';
+import {
+  t,
+  setLang,
+  setContentLang,
+  onLangChange,
+  applyTranslations,
+  getContentLang,
+  getLang,
+} from './i18n.js';
+import {
+  escapeHtml,
+  computeRms,
+  formatDuration,
+  formatBytes,
+  icon,
+  safeStorage,
+  sleep,
+} from './util.js';
+import { Recorder, preferredRecordingMimeType } from './recorder.js';
+import {
+  decodeAudioFile,
+  splitAudioChunks,
+  validateAudioFile,
+  probeAudioDuration,
+  ACCEPTED_EXTENSIONS,
+} from './uploader.js';
 import {
   loadModel,
   transcribe,
@@ -27,7 +49,17 @@ import {
   checkModelCache,
   clearModelCache,
 } from './transcription.js';
-import { addRecording, initStorage, getStorageEstimate } from './storage.js';
+import {
+  addRecording,
+  initStorage,
+  getStorageEstimate,
+  createRecordingSession,
+  appendSessionChunk,
+  saveRecordingSessionProgress,
+  touchRecordingSession,
+  deleteRecordingSession,
+  recoverInterruptedSessions,
+} from './storage.js';
 import { initHistory, refreshHistory, exportAll, stopAllAudio } from './history.js';
 import {
   initTheme,
@@ -57,17 +89,17 @@ const $ = (id) => document.getElementById(id);
 const recorder = new Recorder();
 
 function storedModelId() {
-  const id = localStorage.getItem(STORAGE_KEYS.model);
+  const id = safeStorage.getItem(STORAGE_KEYS.model);
   return MODELS.some((m) => m.id === id) ? id : DEFAULT_LOCAL_MODEL;
 }
 
 function storedProviderId() {
-  const id = localStorage.getItem(STORAGE_KEYS.provider);
+  const id = safeStorage.getItem(STORAGE_KEYS.provider);
   return PROVIDERS.some((p) => p.id === id) ? id : DEFAULT_PROVIDER;
 }
 
 const state = {
-  mode: localStorage.getItem(STORAGE_KEYS.mode) === 'cloud' ? 'cloud' : 'local',
+  mode: safeStorage.getItem(STORAGE_KEYS.mode) === 'cloud' ? 'cloud' : 'local',
   provider: storedProviderId(),
   localModel: storedModelId(),
   contentLang: getContentLang(),
@@ -75,8 +107,8 @@ const state = {
   paused: false,
   segments: [],
   renderedSegments: 0,
-  /** Seconds of audio already accounted for in the timeline. */
-  timeline: 0,
+  /** Absolute start time of the first pending sample. */
+  pendingStart: 0,
   /** Pending (not yet transcribed) microphone samples. */
   pending: [],
   pendingSamples: 0,
@@ -85,10 +117,21 @@ const state = {
   flushHandle: null,
   saving: false,
   starting: false,
+  stopping: false,
   uploading: false,
+  uploadCancelled: false,
+  ready: false,
   modelLoading: false,
   modelFailed: false,
   modelLoadPromise: null,
+  /** Snapshot of language/mode/cloud config for the active session. */
+  sessionConfig: null,
+  sessionId: null,
+  chunkIndex: 0,
+  chunkWriteChain: Promise.resolve(),
+  sessionHeartbeat: null,
+  releaseRecordingLock: null,
+  droppedSamples: 0,
 };
 
 /* ------------------------------------------------------------------ */
@@ -96,40 +139,106 @@ const state = {
 /* ------------------------------------------------------------------ */
 
 function cloudKey(providerId) {
-  return localStorage.getItem(STORAGE_KEYS.apiKey(providerId)) || '';
+  return safeStorage.getItem(STORAGE_KEYS.apiKey(providerId)) || '';
 }
 
 function setCloudKey(providerId, value) {
-  if (value) localStorage.setItem(STORAGE_KEYS.apiKey(providerId), value);
-  else localStorage.removeItem(STORAGE_KEYS.apiKey(providerId));
+  if (value) safeStorage.setItem(STORAGE_KEYS.apiKey(providerId), value);
+  else safeStorage.removeItem(STORAGE_KEYS.apiKey(providerId));
 }
 
 function cloudBase(providerId) {
-  return localStorage.getItem(STORAGE_KEYS.apiBase(providerId)) || getProvider(providerId).apiBase;
+  return safeStorage.getItem(STORAGE_KEYS.apiBase(providerId)) || getProvider(providerId).apiBase;
 }
 
 function setCloudBase(providerId, value) {
-  if (value) localStorage.setItem(STORAGE_KEYS.apiBase(providerId), value);
-  else localStorage.removeItem(STORAGE_KEYS.apiBase(providerId));
+  if (value) safeStorage.setItem(STORAGE_KEYS.apiBase(providerId), value);
+  else safeStorage.removeItem(STORAGE_KEYS.apiBase(providerId));
 }
 
 function cloudModel(providerId) {
-  return localStorage.getItem(STORAGE_KEYS.apiModel(providerId)) || getProvider(providerId).defaultModel;
+  return safeStorage.getItem(STORAGE_KEYS.apiModel(providerId)) || getProvider(providerId).defaultModel;
 }
 
 function setCloudModel(providerId, value) {
-  if (value) localStorage.setItem(STORAGE_KEYS.apiModel(providerId), value);
-  else localStorage.removeItem(STORAGE_KEYS.apiModel(providerId));
+  if (value) safeStorage.setItem(STORAGE_KEYS.apiModel(providerId), value);
+  else safeStorage.removeItem(STORAGE_KEYS.apiModel(providerId));
 }
 
 function cloudApiType(providerId) {
   return (
-    localStorage.getItem(STORAGE_KEYS.apiType(providerId)) || getProvider(providerId).apiType
+    safeStorage.getItem(STORAGE_KEYS.apiType(providerId)) || getProvider(providerId).apiType
   );
 }
 
+function isValidApiBase(value) {
+  if (!value) return false;
+  try {
+    const url = new URL(value);
+    if (url.protocol === 'https:') return true;
+    const host = url.hostname.toLowerCase();
+    return url.protocol === 'http:' && (host === 'localhost' || host === '127.0.0.1' || host === '[::1]');
+  } catch {
+    return false;
+  }
+}
+
 function isCloudConfigured() {
-  return !!(cloudKey(state.provider) && cloudBase(state.provider) && cloudModel(state.provider));
+  return !!(
+    cloudKey(state.provider) &&
+    isValidApiBase(cloudBase(state.provider)) &&
+    cloudModel(state.provider)
+  );
+}
+
+function isBusy() {
+  return (
+    state.recording || state.starting || state.stopping || state.saving || state.uploading
+  );
+}
+
+/** Prevents two tabs from recording (and recovering each other's session). */
+function tryAcquireRecordingLock() {
+  if (!navigator.locks || !navigator.locks.request) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    try {
+      navigator.locks
+        .request('vtw-recording-session', { ifAvailable: true }, async (lock) => {
+          if (!lock) {
+            finish(false);
+            return;
+          }
+          finish(true);
+          await new Promise((release) => {
+            state.releaseRecordingLock = release;
+          });
+        })
+        .catch(() => finish(false));
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+async function acquireRecordingLock() {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (await tryAcquireRecordingLock()) return true;
+    if (attempt < 2) await sleep(150);
+  }
+  return false;
+}
+
+function releaseRecordingLock() {
+  if (!state.releaseRecordingLock) return;
+  const release = state.releaseRecordingLock;
+  state.releaseRecordingLock = null;
+  release();
 }
 
 function cloudOptions() {
@@ -153,6 +262,8 @@ function effectiveModelName() {
 function setModelStatus(kind, detail) {
   const el = $('modelStatus');
   if (!el) return;
+  // The upload flow owns this line while it is running.
+  if (state.uploading) return;
 
   if (state.mode === 'cloud') {
     const provider = getProvider(state.provider);
@@ -190,17 +301,20 @@ function setStatusBadge(stateName) {
   const badge = $('statusBadge');
   if (!badge) return;
   const timerHtml = state.recording ? ` <span class="rec-timer" id="recTimer">${formatDuration(recorder.getElapsed())}</span>` : '';
+  const activeDot = icon('i-dot', 'recording');
   const icons = {
     idle: icon('i-dot'),
-    recording: icon('i-dot', 'recording'),
+    recording: activeDot,
     paused: icon('i-dot'),
-    transcribing: icon('i-dot', 'recording'),
+    transcribing: activeDot,
+    finalizing: activeDot,
   };
   const labels = {
     idle: t('statusIdle'),
     recording: t('statusRecording'),
     paused: t('statusPaused'),
     transcribing: t('statusTranscribing'),
+    finalizing: t('statusFinalizing'),
   };
   badge.innerHTML = `${icons[stateName] || icons.idle} ${labels[stateName] || labels.idle}${timerHtml}`;
   badge.className = `status-badge ${stateName === 'idle' ? '' : stateName}`.trim();
@@ -214,10 +328,15 @@ function updateControlState() {
 
   if (startBtn) {
     startBtn.disabled =
-      state.recording || state.starting || state.saving || state.uploading;
+      !state.ready ||
+      state.recording ||
+      state.starting ||
+      state.stopping ||
+      state.saving ||
+      state.uploading;
   }
-  if (stopBtn) stopBtn.disabled = !state.recording;
-  if (pauseBtn) pauseBtn.disabled = !state.recording;
+  if (stopBtn) stopBtn.disabled = !state.recording || state.stopping;
+  if (pauseBtn) pauseBtn.disabled = !state.recording || state.stopping;
   if (pauseBtn) {
     pauseBtn.innerHTML = state.paused ? icon('i-play') : icon('i-pause');
     pauseBtn.setAttribute('aria-label', state.paused ? t('btnResume') : t('btnPause'));
@@ -284,10 +403,31 @@ function updateAudioMeter(data) {
 /* Recording                                                           */
 /* ------------------------------------------------------------------ */
 
+function dropPending(samples) {
+  let remaining = Math.min(samples, state.pendingSamples);
+  const dropped = remaining;
+  while (remaining > 0 && state.pending.length) {
+    const chunk = state.pending[0];
+    if (chunk.length <= remaining) {
+      state.pending.shift();
+      remaining -= chunk.length;
+    } else {
+      state.pending[0] = chunk.subarray(remaining);
+      remaining = 0;
+    }
+  }
+  // Recompute from the source of truth to avoid subarray accounting drift.
+  state.pendingSamples = state.pending.reduce((sum, c) => sum + c.length, 0);
+  state.pendingStart += dropped / AUDIO.sampleRate;
+  state.droppedSamples += dropped;
+  return dropped;
+}
+
 function takePending(maxSamples) {
-  if (!state.pending.length) return new Float32Array(0);
+  if (!state.pending.length) return { data: new Float32Array(0), start: state.pendingStart };
   const take = Math.min(maxSamples, state.pendingSamples);
   const out = new Float32Array(take);
+  const start = state.pendingStart;
   let filled = 0;
 
   while (filled < take && state.pending.length) {
@@ -305,12 +445,18 @@ function takePending(maxSamples) {
   }
 
   state.pendingSamples -= take;
-  return out;
+  state.pendingStart += take / AUDIO.sampleRate;
+  return { data: out, start };
 }
 
 function pushPending(chunk) {
   state.pending.push(chunk);
   state.pendingSamples += chunk.length;
+
+  const maxSamples = Math.round(AUDIO.maxPendingSec * AUDIO.sampleRate);
+  if (state.pendingSamples > maxSamples) {
+    dropPending(state.pendingSamples - maxSamples);
+  }
 }
 
 /** True when the trailing part of the pending buffer is quiet. */
@@ -367,22 +513,23 @@ function scheduleWindow(final = false) {
   windowQueued = true;
   transcribeChain = transcribeChain
     .then(async () => {
-      const buffer = takePending(windowSamples);
+      const { data: buffer, start: offset } = takePending(windowSamples);
       if (!buffer.length) return;
 
       const duration = buffer.length / AUDIO.sampleRate;
-      const offset = state.timeline;
+      const config = state.sessionConfig || {
+        contentLang: state.contentLang,
+        mode: state.mode,
+        cloud: state.mode === 'cloud' ? cloudOptions() : null,
+      };
 
-      if (computeRms(buffer) < AUDIO.silenceRms) {
-        state.timeline = offset + duration;
-        return;
-      }
+      if (computeRms(buffer) < AUDIO.silenceRms) return;
 
       state.transcribing = true;
-      setStatusBadge('transcribing');
+      if (!state.stopping) setStatusBadge('transcribing');
       try {
-        const result = await transcribe(buffer, state.contentLang, {
-          ...(state.mode === 'cloud' ? cloudOptions() : { timeout: 60000 }),
+        const result = await transcribe(buffer, config.contentLang, {
+          ...(config.mode === 'cloud' ? config.cloud : { timeout: 60000 }),
         });
 
         if (result.chunks && result.chunks.length) {
@@ -398,6 +545,14 @@ function scheduleWindow(final = false) {
           state.segments.push({ start: offset, end: offset + duration, text: result.text.trim() });
         }
         renderSegments();
+        if (state.sessionId && state.segments.length) {
+          const id = state.sessionId;
+          const snapshot = state.segments.map((segment) => ({ ...segment }));
+          saveRecordingSessionProgress(id, {
+            segments: snapshot,
+            transcript: snapshot.map((segment) => segment.text).join(' ').trim(),
+          }).catch((err) => console.warn('保存转写进度失败:', err));
+        }
       } catch (err) {
         console.warn('实时转写失败:', err);
         if (err.code !== 'aborted') {
@@ -405,8 +560,8 @@ function scheduleWindow(final = false) {
         }
       } finally {
         state.transcribing = false;
-        state.timeline = offset + duration;
         if (state.recording) setStatusBadge(state.paused ? 'paused' : 'recording');
+        else if (state.stopping) setStatusBadge('finalizing');
       }
     })
     .catch((err) => console.error(err))
@@ -418,36 +573,58 @@ function scheduleWindow(final = false) {
 }
 
 async function startRecording() {
-  if (state.recording || state.starting) return;
+  if (!state.ready) return;
   if (state.uploading) {
     showToast(t('uploadInProgress'));
     return;
   }
+  if (state.recording || state.starting || state.stopping || state.saving) return;
 
+  state.starting = true;
+  updateControlState();
   if (state.mode === 'local' && !(isReady() && getReadyModel() === state.localModel)) {
     showToast(t('modelLoading'));
     const ok = await ensureModelReady();
-    if (!ok || state.recording) return;
+    if (!ok || state.recording || state.uploading) {
+      state.starting = false;
+      updateControlState();
+      if (state.uploading) showToast(t('uploadInProgress'));
+      return;
+    }
   }
   if (state.mode === 'cloud' && !isCloudConfigured()) {
+    state.starting = false;
+    updateControlState();
     showToast(t('cloudConfigRequired'));
     return;
   }
   if (!recorder.supported) {
+    state.starting = false;
+    updateControlState();
     showErrorToast(t('micUnsupported'));
     return;
   }
-
-  if (state.starting || state.recording) return;
-  state.starting = true;
+  if (!(await acquireRecordingLock())) {
+    state.starting = false;
+    updateControlState();
+    showToast(t('recordingInAnotherTab'));
+    return;
+  }
   updateControlState();
 
   state.segments = [];
   state.renderedSegments = 0;
-  state.timeline = 0;
+  state.pendingStart = 0;
   state.pending = [];
   state.pendingSamples = 0;
   state.transcribing = false;
+  state.droppedSamples = 0;
+  state.sessionConfig = {
+    contentLang: state.contentLang,
+    mode: state.mode,
+    model: effectiveModelName(),
+    cloud: state.mode === 'cloud' ? cloudOptions() : null,
+  };
   transcribeChain = Promise.resolve();
   windowQueued = false;
   renderSegments();
@@ -456,14 +633,47 @@ async function startRecording() {
     pushPending(chunk);
   };
   recorder.onAnalyser = (data) => updateAudioMeter(data);
-  recorder.onStop = (blob) => {
-    saveSession(blob);
+  recorder.onChunk = (blob) => {
+    if (!state.sessionId) return;
+    const id = state.sessionId;
+    const index = state.chunkIndex++;
+    state.chunkWriteChain = state.chunkWriteChain
+      .then(() => appendSessionChunk(id, blob, index))
+      .catch((err) => console.warn('保存录音分块失败:', err));
+    return state.chunkWriteChain;
+  };
+  recorder.onError = (err) => {
+    if (state.recording && !state.stopping) {
+      showErrorToast(t('genericError', { message: err.message || 'recorder-failed' }));
+      stopRecording();
+    }
   };
 
   try {
+    state.chunkIndex = 0;
+    state.chunkWriteChain = Promise.resolve();
+    try {
+      state.sessionId = await createRecordingSession({
+        mimeType: preferredRecordingMimeType() || 'audio/webm',
+        source: 'mic',
+        language: state.sessionConfig.contentLang,
+        model: state.sessionConfig.model,
+      });
+    } catch (err) {
+      // Losing crash recovery must not prevent the actual recording.
+      state.sessionId = null;
+      console.warn('创建录音会话失败:', err);
+    }
+
     await recorder.start();
     state.recording = true;
     state.paused = false;
+    if (state.sessionId) {
+      const id = state.sessionId;
+      state.sessionHeartbeat = setInterval(() => {
+        touchRecordingSession(id).catch(() => {});
+      }, 5000);
+    }
     updateControlState();
     setStatusBadge('recording');
 
@@ -473,6 +683,14 @@ async function startRecording() {
     }, 1000);
   } catch (err) {
     console.error(err);
+    state.recording = false;
+    state.paused = false;
+    state.stopping = false;
+    if (state.timerHandle) {
+      clearInterval(state.timerHandle);
+      state.timerHandle = null;
+    }
+    recorder.cancel();
     const message =
       err.message === 'permission-denied'
         ? t('micDenied', { message: 'permission denied' })
@@ -481,36 +699,86 @@ async function startRecording() {
           : t('genericError', { message: err.message });
     showErrorToast(message);
     setStatusBadge('idle');
+    if (state.sessionHeartbeat) {
+      clearInterval(state.sessionHeartbeat);
+      state.sessionHeartbeat = null;
+    }
+    if (state.sessionId) {
+      const id = state.sessionId;
+      state.sessionId = null;
+      deleteRecordingSession(id).catch(() => {});
+    }
   } finally {
+    if (!state.recording) releaseRecordingLock();
     state.starting = false;
     updateControlState();
   }
 }
 
 async function stopRecording() {
-  if (!state.recording) return;
+  if (!state.recording || state.stopping) return;
 
+  state.stopping = true;
+  state.recording = false;
   if (state.timerHandle) {
     clearInterval(state.timerHandle);
     state.timerHandle = null;
   }
+  if (state.sessionHeartbeat) {
+    clearInterval(state.sessionHeartbeat);
+    state.sessionHeartbeat = null;
+  }
+  updateControlState();
+  setStatusBadge('finalizing');
 
-  // Flush everything still buffered before tearing the recorder down.
-  state.recording = false;
-  while (state.pendingSamples > 0) {
-    await scheduleWindow(true);
-    await transcribeChain;
+  let result = null;
+  let stopError = null;
+  try {
+    // Stop capture first. Once this settles no new PCM can enter `pending`,
+    // so the drain loop below is guaranteed to make progress.
+    result = await recorder.stop();
+  } catch (err) {
+    stopError = err;
+    console.warn('停止录音失败:', err);
+  }
+  state.paused = false;
+
+  try {
+    await state.chunkWriteChain.catch(() => {});
+    // A window may already own the pending audio when the user stops, so do
+    // not assume an empty queue means there is nothing left to wait for.
+    await transcribeChain.catch(() => {});
+    while (state.pendingSamples > 0) {
+      const before = state.pendingSamples;
+      await scheduleWindow(true);
+      await transcribeChain;
+      if (state.pendingSamples >= before) {
+        console.warn('转写队列未能继续消费，停止 finalize 以避免死循环');
+        break;
+      }
+    }
+  } catch (err) {
+    console.warn('完成录音转写失败:', err);
   }
 
-  abortTranscription();
-  recorder.stop();
+  if (state.droppedSamples > 0) {
+    showToast(
+      t('audioBacklogDropped', {
+        duration: formatDuration(state.droppedSamples / AUDIO.sampleRate),
+      })
+    );
+  }
+
+  await saveSession(result && result.blob, (result && result.error) || stopError);
+  releaseRecordingLock();
+  state.stopping = false;
   state.paused = false;
   updateControlState();
   setStatusBadge('idle');
 }
 
 function pauseRecording() {
-  if (!state.recording) return;
+  if (!state.recording || state.stopping) return;
   if (state.paused) {
     recorder.resume();
     state.paused = false;
@@ -522,28 +790,49 @@ function pauseRecording() {
   setStatusBadge(state.paused ? 'paused' : 'recording');
 }
 
-async function saveSession(blob) {
+async function saveSession(blob, recorderError) {
   if (state.saving) return;
+  const config = state.sessionConfig || {
+    contentLang: state.contentLang,
+    model: effectiveModelName(),
+  };
+  const sessionId = state.sessionId;
   state.saving = true;
+  updateControlState();
+  let saved = false;
   try {
     const text = state.segments.map((s) => s.text).join(' ').trim();
     const duration = recorder.getCapturedDuration();
-    await addRecording({
+    const result = await addRecording({
       audioBlob: blob,
       transcript: text || t('noSpeech'),
-      language: state.contentLang,
+      language: config.contentLang,
       source: 'mic',
       segments: state.segments,
-      model: effectiveModelName(),
+      model: config.model,
       duration,
     });
-    showToast(t('liveSaved'));
+    saved = true;
+    if (blob && !result.audioSaved && result.audioError) {
+      showErrorToast(t('audioNotSaved', { message: result.audioError.message || 'quota' }));
+    } else if (recorderError) {
+      showErrorToast(t('liveSaveFailed', { message: recorderError.message || 'recorder-failed' }));
+    } else {
+      showToast(t('liveSaved'));
+    }
     refreshHistory();
     updateStorageUsage();
   } catch (err) {
     console.error('保存失败:', err);
     showErrorToast(t('liveSaveFailed', { message: err.message }));
   } finally {
+    if (saved && sessionId) {
+      await deleteRecordingSession(sessionId).catch((err) => {
+        console.warn('清理录音会话失败:', err);
+      });
+      state.sessionId = null;
+    }
+    recorder.releaseResult();
     state.saving = false;
     updateControlState();
   }
@@ -573,12 +862,12 @@ function stopTimer() {
 /* ------------------------------------------------------------------ */
 
 async function handleFileUpload(file) {
-  if (state.recording) {
-    showToast(t('stopBeforeSwitch'));
-    return;
-  }
   if (state.uploading) {
     showToast(t('uploadInProgress'));
+    return;
+  }
+  if (state.starting || state.recording || state.stopping || state.saving) {
+    showToast(t(state.starting ? 'configLocked' : 'stopBeforeSwitch'));
     return;
   }
   const validation = validateAudioFile(file);
@@ -600,59 +889,142 @@ async function handleFileUpload(file) {
     showToast(t('cloudConfigRequired'));
     return;
   }
+  if (state.starting || state.recording || state.stopping || state.saving) {
+    showToast(t(state.starting ? 'configLocked' : 'stopBeforeSwitch'));
+    return;
+  }
 
   if (state.uploading) {
     showToast(t('uploadInProgress'));
     return;
   }
   state.uploading = true;
+  state.uploadCancelled = false;
   updateControlState();
 
+  const config = {
+    contentLang: state.contentLang,
+    mode: state.mode,
+    model: effectiveModelName(),
+    cloud: state.mode === 'cloud' ? cloudOptions() : null,
+  };
   const statusEl = $('modelStatus');
   const progress = $('uploadProgress');
   const fill = $('uploadProgressFill');
+  const cancelBtn = $('uploadCancelBtn');
   const setProgress = (pct) => {
-    if (fill) fill.style.width = `${pct}%`;
+    const value = Math.max(0, Math.min(100, Math.round(pct)));
+    if (fill) fill.style.width = `${value}%`;
+    if (progress) progress.setAttribute('aria-valuenow', String(value));
+  };
+  const setStatus = (text) => {
+    if (statusEl) statusEl.textContent = text;
   };
 
   try {
-    if (statusEl) statusEl.textContent = `📁 ${file.name}`;
+    if (cancelBtn) {
+      cancelBtn.hidden = false;
+      cancelBtn.classList.remove('hidden');
+    }
+    setStatus(`📁 ${file.name}`);
     if (progress) progress.classList.add('visible');
-    setProgress(5);
+    setProgress(3);
 
+    const probed = await probeAudioDuration(file);
+    if (probed && probed > AUDIO.maxDurationSec) {
+      const err = new Error('audio-too-long');
+      err.code = 'audio-too-long';
+      throw err;
+    }
+    if (state.uploadCancelled) {
+      throw Object.assign(new Error('aborted'), { code: 'aborted' });
+    }
+
+    setStatus(`📁 ${t('uploadDecoding')}`);
     const { audioData, duration } = await decodeAudioFile(file);
-    setProgress(25);
+    if (state.uploadCancelled) throw Object.assign(new Error('aborted'), { code: 'aborted' });
+    setProgress(22);
 
+    setStatus(`📁 ${t('uploadChunking')}`);
     const chunks = splitAudioChunks(audioData, AUDIO.fileChunkSec);
     const allSegments = [];
-    let fullText = '';
+    const startedAt = performance.now();
+    let processedSeconds = 0;
+    let failed = null;
 
     for (let i = 0; i < chunks.length; i++) {
-      if (statusEl) statusEl.textContent = t('uploadProgress', { current: i + 1, total: chunks.length });
-      setProgress(25 + ((i / chunks.length) * 70));
+      if (state.uploadCancelled) break;
 
-      const result = await transcribe(chunks[i].data, state.contentLang, {
-        ...(state.mode === 'cloud' ? cloudOptions() : { timeout: 600000 }),
-      });
+      const chunk = chunks[i];
+      const processed = processedSeconds / AUDIO.sampleRate;
+      const elapsed = (performance.now() - startedAt) / 1000;
+      const eta = processed > 0 && elapsed > 0
+        ? Math.max(0, (duration - processed) * (elapsed / processed))
+        : null;
+      const etaText = eta != null && eta < 24 * 3600
+        ? ` · ${t('uploadEta', { time: formatDuration(eta) })}`
+        : '';
+      setStatus(`${t('uploadProgress', { current: i + 1, total: chunks.length })}${etaText}`);
+      setProgress(22 + (i / chunks.length) * 72);
 
-      if (result.chunks && result.chunks.length) {
+      processedSeconds += chunk.data.length;
+      if (computeRms(chunk.data) < AUDIO.silenceRms) continue;
+
+      let result = null;
+      let lastError = null;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        if (state.uploadCancelled) break;
+        try {
+          result = await transcribe(chunk.data, config.contentLang, {
+            ...(config.mode === 'cloud' ? config.cloud : { timeout: 600000 }),
+          });
+          lastError = null;
+          break;
+        } catch (err) {
+          lastError = err;
+          if (err.code === 'aborted' || state.uploadCancelled) break;
+          if (attempt < 3) {
+            setStatus(t('uploadRetry', { attempt, total: 3 }));
+            await sleep(500 * attempt);
+          }
+        }
+      }
+
+      if (state.uploadCancelled || (lastError && lastError.code === 'aborted')) break;
+      if (lastError) {
+        failed = lastError;
+        break;
+      }
+
+      if (result && result.chunks && result.chunks.length) {
         result.chunks.forEach((c) => {
           const text = (c.text || '').trim();
           if (!text) return;
           allSegments.push({
-            start: chunks[i].start + (c.start || 0),
-            end: chunks[i].start + (c.end || c.start || chunks[i].duration),
+            start: chunk.start + (c.start || 0),
+            end: chunk.start + (c.end || c.start || chunk.duration),
             text,
           });
         });
-      } else if (result.text && result.text.trim()) {
+      } else if (result && result.text && result.text.trim()) {
         allSegments.push({
-          start: chunks[i].start,
-          end: chunks[i].start + chunks[i].duration,
+          start: chunk.start,
+          end: chunk.start + chunk.duration,
           text: result.text.trim(),
         });
       }
-      fullText += `${result.text || ''} `;
+    }
+
+    const partial = state.uploadCancelled || !!failed;
+    if (partial && !allSegments.length && !failed) {
+      setProgress(0);
+      showToast(t('uploadCancelled'));
+      return;
+    }
+    // Cancellation is meaningless once the result is being committed.
+    if (cancelBtn) {
+      cancelBtn.hidden = true;
+      cancelBtn.classList.add('hidden');
     }
 
     // A File is already a Blob: storing it directly avoids a third in-memory
@@ -660,34 +1032,62 @@ async function handleFileUpload(file) {
     const blob = file instanceof Blob
       ? file
       : new Blob([file], { type: file.type || 'application/octet-stream' });
-    await addRecording({
+    const fullText = allSegments.map((s) => s.text).join(' ');
+    const saveResult = await addRecording({
       audioBlob: blob,
-      transcript: fullText.trim() || t('noSpeech'),
-      language: state.contentLang,
+      transcript: fullText || t('noSpeech'),
+      language: config.contentLang,
       source: 'upload',
       segments: allSegments,
-      model: effectiveModelName(),
+      model: config.model,
       duration,
+      interrupted: partial,
     });
 
+    // Replace any transcript left over from a previous live recording rather
+    // than appending the uploaded result to it.
+    state.segments = [];
+    state.renderedSegments = 0;
+    renderSegments();
     state.segments = allSegments;
     state.renderedSegments = 0;
     renderSegments();
-
     setProgress(100);
-    if (statusEl) statusEl.textContent = `✅ ${t('uploadDone')}`;
-    showToast(t('uploadDone'));
+
+    if (saveResult && !saveResult.audioSaved) {
+      showErrorToast(t('audioNotSaved', { message: saveResult.audioError?.message || 'quota' }));
+    } else if (partial && failed) {
+      showErrorToast(t('uploadFailed', { message: describeError(failed) }));
+    } else if (partial) {
+      showToast(t('uploadCancelled'));
+    } else {
+      setStatus(`✅ ${t('uploadDone')}`);
+      showToast(t('uploadDone'));
+    }
     refreshHistory();
+    updateStorageUsage();
   } catch (err) {
     console.error('识别失败:', err);
-    if (statusEl) statusEl.textContent = `❌ ${t('uploadFailed', { message: describeError(err) })}`;
-    showErrorToast(t('uploadFailed', { message: describeError(err) }));
-    setProgress(0);
+    if (err.code === 'aborted' || state.uploadCancelled) {
+      showToast(t('uploadCancelled'));
+      setProgress(0);
+    } else {
+      setStatus(`❌ ${t('uploadFailed', { message: describeError(err) })}`);
+      showErrorToast(t('uploadFailed', { message: describeError(err) }));
+      setProgress(0);
+    }
   } finally {
     state.uploading = false;
+    state.uploadCancelled = false;
+    if (cancelBtn) {
+      cancelBtn.hidden = true;
+      cancelBtn.classList.add('hidden');
+    }
     updateControlState();
     setTimeout(() => {
+      if (state.uploading) return;
       if (progress) progress.classList.remove('visible');
+      if (statusEl) setModelStatus();
     }, 1500);
   }
 }
@@ -708,7 +1108,7 @@ function describeError(err) {
     case 'audio-too-long':
       return t('audioTooLong', { hours: Math.round(AUDIO.maxDurationSec / 3600) });
     case 'invalid-api-base':
-      return t('apiBaseInvalid');
+      return t('apiBaseInsecure');
     case 'http-error':
       return t('cloudError', {
         status: err.status || '?',
@@ -740,6 +1140,26 @@ async function handleSharedFile(blob) {
   await handleFileUpload(file);
 }
 
+async function handleSharedText(text) {
+  const value = String(text || '').trim();
+  if (!value) return;
+  try {
+    await addRecording({
+      transcript: value,
+      language: state.contentLang,
+      source: 'upload',
+      segments: [],
+      model: effectiveModelName(),
+      duration: 0,
+    });
+    refreshHistory();
+    updateStorageUsage();
+    showToast(t('shareTextSaved'));
+  } catch (err) {
+    showErrorToast(t('genericError', { message: err.message }));
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* UI construction                                                     */
 /* ------------------------------------------------------------------ */
@@ -764,7 +1184,9 @@ function renderProviderOptions() {
 
 function updateModeUI() {
   document.querySelectorAll('.mode-option').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.mode === state.mode);
+    const active = btn.dataset.mode === state.mode;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
   });
   const section = $('apiKeySection');
   if (section) section.classList.toggle('hidden', state.mode !== 'cloud');
@@ -879,12 +1301,8 @@ async function ensureModelReady() {
 }
 
 async function selectLocalModel(modelId) {
-  if (state.recording) {
-    showToast(t('stopBeforeSwitch'));
-    return;
-  }
-  if (state.uploading) {
-    showToast(t('uploadInProgress'));
+  if (isBusy()) {
+    showToast(t(state.uploading ? 'uploadInProgress' : state.starting ? 'configLocked' : 'stopBeforeSwitch'));
     return;
   }
 
@@ -923,25 +1341,21 @@ async function selectLocalModel(modelId) {
   }
 
   state.localModel = modelId;
-  localStorage.setItem(STORAGE_KEYS.model, modelId);
+  safeStorage.setItem(STORAGE_KEYS.model, modelId);
   state.mode = 'local';
-  localStorage.setItem(STORAGE_KEYS.mode, 'local');
+  safeStorage.setItem(STORAGE_KEYS.mode, 'local');
   updateLocalModelUI();
   updateModeUI();
   requestModelLoad();
 }
 
 function selectProvider(providerId) {
-  if (state.recording) {
-    showToast(t('stopBeforeSwitch'));
-    return;
-  }
-  if (state.uploading) {
-    showToast(t('uploadInProgress'));
+  if (isBusy()) {
+    showToast(t(state.uploading ? 'uploadInProgress' : state.starting ? 'configLocked' : 'stopBeforeSwitch'));
     return;
   }
   state.provider = providerId;
-  localStorage.setItem(STORAGE_KEYS.provider, providerId);
+  safeStorage.setItem(STORAGE_KEYS.provider, providerId);
   updateCloudConfigUI();
   setModelStatus();
 }
@@ -969,17 +1383,14 @@ function bindEvents() {
     btn.addEventListener('click', () => {
       const mode = btn.dataset.mode;
       if (mode === state.mode) return;
-      if (state.recording) {
-        showToast(t('stopBeforeSwitch'));
-        return;
-      }
-      if (state.uploading) {
-        showToast(t('uploadInProgress'));
+      if (isBusy()) {
+        showToast(t(state.uploading ? 'uploadInProgress' : state.starting ? 'configLocked' : 'stopBeforeSwitch'));
         return;
       }
       state.mode = mode;
-      localStorage.setItem(STORAGE_KEYS.mode, mode);
+      safeStorage.setItem(STORAGE_KEYS.mode, mode);
       updateModeUI();
+      if (mode === 'cloud' && state.modelLoadPromise) abortModelLoad();
       if (mode === 'local' && !(isReady() && getReadyModel() === state.localModel)) {
         const model = getModel(state.localModel);
         if (model.local) {
@@ -1007,16 +1418,32 @@ function bindEvents() {
     });
   });
 
-  $('providerSelect')?.addEventListener('change', (e) => selectProvider(e.target.value));
+  $('providerSelect')?.addEventListener('change', (e) => {
+    if (isBusy()) {
+      e.target.value = state.provider;
+      showToast(t('configLocked'));
+      return;
+    }
+    selectProvider(e.target.value);
+  });
 
   const saveBtn = $('saveApiKeyBtn');
   if (saveBtn) {
     saveBtn.addEventListener('click', () => {
+      if (isBusy()) {
+        showToast(t('configLocked'));
+        return;
+      }
+      const base = ($('apiBaseInput')?.value || '').trim();
+      if (base && !isValidApiBase(base)) {
+        showErrorToast(t('apiBaseInsecure'));
+        return;
+      }
       setCloudKey(state.provider, ($('apiKeyInput')?.value || '').trim());
-      setCloudBase(state.provider, ($('apiBaseInput')?.value || '').trim());
+      setCloudBase(state.provider, base);
       setCloudModel(state.provider, ($('apiModelInput')?.value || '').trim());
       const type = $('apiTypeSelect')?.value;
-      if (type) localStorage.setItem(STORAGE_KEYS.apiType(state.provider), type);
+      if (type) safeStorage.setItem(STORAGE_KEYS.apiType(state.provider), type);
       showToast(t('apiKeySaved'));
       updateCloudConfigUI();
       setModelStatus();
@@ -1029,9 +1456,24 @@ function bindEvents() {
 
   document.querySelectorAll('.lang-option').forEach((btn) => {
     btn.addEventListener('click', () => {
+      if (isBusy()) {
+        showToast(t('configLocked'));
+        return;
+      }
       state.contentLang = btn.dataset.lang;
-      setLang(btn.dataset.lang);
+      setContentLang(btn.dataset.lang);
+      updateLanguageUI();
     });
+  });
+
+  $('uiLangToggle')?.addEventListener('click', () => {
+    setLang(getLang() === 'en-US' ? 'zh-CN' : 'en-US');
+  });
+
+  $('uploadCancelBtn')?.addEventListener('click', () => {
+    if (!state.uploading) return;
+    state.uploadCancelled = true;
+    abortTranscription();
   });
 
   const uploadArea = $('uploadArea');
@@ -1042,6 +1484,7 @@ function bindEvents() {
       fileInput?.click();
     });
     uploadArea.addEventListener('keydown', (e) => {
+      if (e.target.closest('a, button')) return;
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         fileInput?.click();
@@ -1068,8 +1511,8 @@ function bindEvents() {
   }
 
   $('clearModelsBtn')?.addEventListener('click', async () => {
-    if (state.uploading) {
-      showToast(t('uploadInProgress'));
+    if (isBusy()) {
+      showToast(t(state.uploading ? 'uploadInProgress' : state.starting ? 'configLocked' : 'stopBeforeSwitch'));
       return;
     }
     const ok = await showDialog({
@@ -1118,7 +1561,7 @@ function bindEvents() {
   window.addEventListener('offline', updateOnlineStatus);
   window.addEventListener('beforeunload', (event) => {
     stopAllAudio();
-    if (state.recording) {
+    if (isBusy()) {
       event.preventDefault();
       event.returnValue = '';
     }
@@ -1179,11 +1622,20 @@ function updateLanguageUI() {
     btn.classList.toggle('active', active);
     btn.setAttribute('aria-pressed', active ? 'true' : 'false');
   });
+  const toggle = $('uiLangToggle');
+  if (toggle) {
+    const englishUi = getLang() === 'en-US';
+    toggle.textContent = englishUi ? '中' : 'EN';
+    toggle.title = t('uiLanguage');
+    toggle.setAttribute('aria-label', t('uiLanguage'));
+  }
 }
 
 async function init() {
+  const launchAction = handleLaunchParams();
   initTheme();
   applyTranslations();
+  document.documentElement.lang = getLang() === 'en-US' ? 'en' : 'zh-CN';
 
   renderModelOptions();
   renderProviderOptions();
@@ -1193,13 +1645,44 @@ async function init() {
   const fileInput = $('fileInput');
   if (fileInput) fileInput.setAttribute('accept', `audio/*,${ACCEPTED_EXTENSIONS}`);
 
+  // Bind before the first await so the "upload" shortcut can open the picker
+  // while the launch gesture is still valid.
+  bindEvents();
+  updateControlState();
+  watchInstallPrompt();
+  onPwaEvent('install-available', () => {
+    const btn = $('installBtn');
+    if (btn) {
+      btn.hidden = false;
+      btn.classList.add('visible');
+    }
+  });
+  if (launchAction === 'upload') fileInput?.click();
+
   // Migrate any data left behind by earlier releases.
   try {
     await initStorage();
+    const recovered = await recoverInterruptedSessions();
+    if (recovered > 0) {
+      showToast(t('recoveredRecordings', { count: recovered }));
+    }
+    setTimeout(async () => {
+      try {
+        if (isBusy()) return;
+        const late = await recoverInterruptedSessions();
+        if (late > 0) {
+          showToast(t('recoveredRecordings', { count: late }));
+          refreshHistory();
+        }
+      } catch {
+        /* recovery is best-effort */
+      }
+    }, AUDIO.sessionRecoverAfterMs + 5000);
   } catch (err) {
     console.error('存储初始化失败:', err);
   }
 
+  state.ready = true;
   updateLanguageUI();
   updateLocalModelUI();
   updateModeUI();
@@ -1207,7 +1690,6 @@ async function init() {
   updateOnlineStatus();
   setStatusBadge('idle');
 
-  bindEvents();
   initHistory();
   updateStorageUsage();
 
@@ -1246,6 +1728,12 @@ async function init() {
   on('model:loaded', () => {
     if (state.modelLoading) hideDownloadProgress();
   });
+  on('model:unloaded', () => {
+    state.modelLoading = false;
+    state.modelFailed = false;
+    hideDownloadProgress();
+    setModelStatus();
+  });
   on('model:error', ({ message, code }) => {
     console.error('Model load error:', message);
     if (code === 'aborted') return;
@@ -1277,37 +1765,32 @@ async function init() {
   }
 
   // PWA integration.
-  watchInstallPrompt();
-  onPwaEvent('install-available', () => {
-    const btn = $('installBtn');
-    if (btn) {
-      btn.hidden = false;
-      btn.classList.add('visible');
-    }
-  });
   onPwaEvent('update-available', ({ registration }) => {
     const banner = $('updateBanner');
     if (!banner) return;
     banner.hidden = false;
-    banner.querySelector('[data-action="update"]')?.addEventListener('click', () => {
-      applyUpdate(registration);
-    });
+    const button = banner.querySelector('[data-action="update"]');
+    if (button) {
+      button.onclick = () => {
+        if (isBusy()) {
+          showToast(t('configLocked'));
+          return;
+        }
+        applyUpdate(registration);
+      };
+    }
   });
   registerServiceWorker();
 
-  const action = handleLaunchParams();
-  if (action === 'record') {
+  if (launchAction === 'record') {
     // The model may still be loading; startRecording waits for it.
     await startRecording();
-  } else if (action === 'upload') {
-    // Keep this inside the launch gesture instead of deferring it.
-    $('fileInput')?.click();
   }
 
   // A file shared from another app, or opened through the file handler.
-  watchLaunchQueue(async (file, targetURL) => {
-    if (file) {
-      await handleSharedFile(file);
+  watchLaunchQueue(async (files, targetURL) => {
+    if (files && files.length) {
+      for (const file of files) await handleSharedFile(file);
       return;
     }
     if (targetURL) {
@@ -1326,7 +1809,7 @@ async function init() {
     if (shared && shared.blob) {
       await handleSharedFile(shared.blob);
     } else if (shared && shared.text) {
-      showToast(t('shareTextUnsupported'));
+      await handleSharedText(shared.text);
     } else {
       showErrorToast(t('uploadUnsupported'));
     }
@@ -1342,7 +1825,7 @@ async function init() {
 function updateThemeButton() {
   const btn = $('themeToggle');
   if (!btn) return;
-  const pref = localStorage.getItem(STORAGE_KEYS.theme) || 'system';
+  const pref = safeStorage.getItem(STORAGE_KEYS.theme) || 'system';
   btn.textContent = pref === 'system' ? '🖥️' : pref === 'dark' ? '☀️' : '🌙';
   btn.setAttribute('aria-label', t('themeToggle'));
   btn.title = t('themeToggle');

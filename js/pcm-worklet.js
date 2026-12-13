@@ -37,6 +37,16 @@ class VtoWPcmCapture extends AudioWorkletProcessor {
 
     this.out = new Float32Array(2048);
     this.outLen = 0;
+
+    // The main thread asks for a flush before tearing down the graph so the
+    // final few milliseconds are not lost.
+    this.port.onmessage = (event) => {
+      const data = event.data;
+      if (data && data.type === 'flush') {
+        this.flush();
+        this.port.postMessage({ type: 'flushed', id: data.id });
+      }
+    };
   }
 
   setupFilter() {
@@ -92,7 +102,7 @@ class VtoWPcmCapture extends AudioWorkletProcessor {
     }
 
     this.inIndex += ch.length;
-    this.flush();
+    if (this.outLen >= this.out.length) this.flush();
     return true;
   }
 

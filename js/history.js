@@ -16,6 +16,7 @@ import {
   formatVttTime,
   formatDateTime,
   downloadFile,
+  extensionForMime,
   debounce,
   icon,
 } from './util.js';
@@ -26,6 +27,8 @@ let currentPage = 1;
 let totalRecords = 0;
 let filters = { query: '', language: null, source: null };
 let searchInputEl = null;
+let refreshSeq = 0;
+let playPending = new Set();
 const activeAudio = new Map();
 /** Records currently rendered, keyed by id, so edits can be merged back. */
 const recordsById = new Map();
@@ -56,7 +59,10 @@ function modelLabel(model) {
 function renderSegmentList(rec) {
   const segs = rec.segments || [];
   if (!segs.length) {
-    return `<div class="history-seg"><span class="history-seg-text">${escapeHtml(rec.transcript) || escapeHtml(t('noText'))}</span></div>`;
+    const fallback = rec.interrupted && !String(rec.transcript || '').trim()
+      ? t('interruptedRecording')
+      : escapeHtml(rec.transcript) || escapeHtml(t('noText'));
+    return `<div class="history-seg"><span class="history-seg-text">${fallback}</span></div>`;
   }
   return segs
     .map(
@@ -72,6 +78,9 @@ function renderItem(rec) {
   const id = Number(rec.id);
   const date = formatDateTime(rec.timestamp, locale());
   const playing = activeAudio.has(id) && !activeAudio.get(id).audio.paused;
+  const hasAudio = rec.hasAudio !== false;
+  const audioDisabled = hasAudio ? '' : ' disabled';
+  const audioTitle = hasAudio ? t('play') : t('audioUnavailable');
 
   return `
   <article class="history-item" data-id="${id}">
@@ -84,7 +93,7 @@ function renderItem(rec) {
     </div>
     <div class="history-segments">${renderSegmentList(rec)}</div>
     <div class="history-actions">
-      <button class="hist-btn" data-action="play" title="${escapeHtml(t('play'))}" aria-label="${escapeHtml(t('play'))}">
+      <button class="hist-btn" data-action="play" title="${escapeHtml(audioTitle)}" aria-label="${escapeHtml(audioTitle)}"${audioDisabled}>
         ${icon(playing ? 'i-pause' : 'i-play')}
       </button>
       <button class="hist-btn" data-action="edit" title="${escapeHtml(t('editTranscript'))}" aria-label="${escapeHtml(t('editTranscript'))}">
@@ -102,7 +111,7 @@ function renderItem(rec) {
       <button class="hist-btn" data-action="json" title="${escapeHtml(t('exportJson'))}" aria-label="${escapeHtml(t('exportJson'))}">
         ${icon('i-code')}
       </button>
-      <button class="hist-btn" data-action="audio" title="${escapeHtml(t('exportAudio'))}" aria-label="${escapeHtml(t('exportAudio'))}">
+      <button class="hist-btn" data-action="audio" title="${escapeHtml(hasAudio ? t('exportAudio') : t('audioUnavailable'))}" aria-label="${escapeHtml(hasAudio ? t('exportAudio') : t('audioUnavailable'))}"${audioDisabled}>
         ${icon('i-download')}
       </button>
       <button class="hist-btn" data-action="delete" title="${escapeHtml(t('delete'))}" aria-label="${escapeHtml(t('delete'))}">
@@ -155,14 +164,23 @@ export async function refreshHistory() {
   const list = $('historyList');
   if (!list) return;
 
+  const seq = ++refreshSeq;
   const offset = (currentPage - 1) * PAGE_SIZE;
-  const { items, total } = await listRecordings({
-    query: filters.query,
-    language: filters.language,
-    source: filters.source,
-    limit: PAGE_SIZE,
-    offset,
-  });
+  let page;
+  try {
+    page = await listRecordings({
+      query: filters.query,
+      language: filters.language,
+      source: filters.source,
+      limit: PAGE_SIZE,
+      offset,
+    });
+  } catch (err) {
+    console.error('读取历史记录失败:', err);
+    return;
+  }
+  if (seq !== refreshSeq) return;
+  const { items, total } = page;
   totalRecords = total;
   recordsById.clear();
 
@@ -230,9 +248,17 @@ function bindItemEvents() {
     });
     item.querySelector('[data-action="audio"]')?.addEventListener('click', async (e) => {
       e.stopPropagation();
-      const blob = await getAudioBlob(id);
-      if (!blob) return;
-      downloadFile(`audio_${id}.webm`, blob, blob.type || 'audio/webm');
+      try {
+        const blob = await getAudioBlob(id);
+        if (!blob) {
+          window.alert(t('audioUnavailable'));
+          return;
+        }
+        const ext = extensionForMime(blob.type, 'webm');
+        downloadFile(`audio_${id}.${ext}`, blob, blob.type || 'application/octet-stream');
+      } catch (err) {
+        console.error('导出音频失败:', err);
+      }
     });
     item.querySelector('[data-action="edit"]')?.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -252,8 +278,13 @@ async function togglePlay(id, button) {
   const existing = activeAudio.get(id);
   if (existing) {
     if (existing.audio.paused) {
-      await existing.audio.play().catch(() => {});
-      setPlayIcon(button, true);
+      try {
+        await existing.audio.play();
+        setPlayIcon(button, true);
+      } catch {
+        stopAudio(id);
+        setPlayIcon(button, false);
+      }
     } else {
       existing.audio.pause();
       setPlayIcon(button, false);
@@ -261,27 +292,36 @@ async function togglePlay(id, button) {
     return;
   }
 
-  const blob = await getAudioBlob(id);
-  if (!blob) return;
+  if (playPending.has(id)) return;
+  playPending.add(id);
+  try {
+    const blob = await getAudioBlob(id);
+    if (!blob) {
+      window.alert(t('audioUnavailable'));
+      return;
+    }
 
-  const url = URL.createObjectURL(blob);
-  const audio = new Audio(url);
-  activeAudio.set(id, { audio, url });
-  setPlayIcon(button, true);
+    const url = URL.createObjectURL(blob);
+    const audio = new Audio(url);
+    activeAudio.set(id, { audio, url });
 
-  audio.addEventListener('ended', () => {
+    audio.addEventListener('ended', () => {
+      stopAudio(id);
+      setPlayIcon(button, false);
+    });
+    audio.addEventListener('error', () => {
+      stopAudio(id);
+      setPlayIcon(button, false);
+    });
+
+    await audio.play();
+    setPlayIcon(button, true);
+  } catch {
     stopAudio(id);
     setPlayIcon(button, false);
-  });
-  audio.addEventListener('error', () => {
-    stopAudio(id);
-    setPlayIcon(button, false);
-  });
-
-  await audio.play().catch(() => {
-    stopAudio(id);
-    setPlayIcon(button, false);
-  });
+  } finally {
+    playPending.delete(id);
+  }
 }
 
 function setPlayIcon(button, playing) {
@@ -345,7 +385,7 @@ function buildTxt(rec) {
 
 function buildSrt(rec) {
   if (!rec.segments || !rec.segments.length) {
-    return `1\n00:00:00,000 --> 00:00:10,000\n${rec.transcript || ''}\n`;
+    return `1\n00:00:00,000 --> ${formatSrtTime(rec.duration || 10)}\n${rec.transcript || ''}\n`;
   }
   return rec.segments
     .map((s, i) => `${i + 1}\n${formatSrtTime(s.start)} --> ${formatSrtTime(s.end)}\n${s.text}\n`)
@@ -355,7 +395,7 @@ function buildSrt(rec) {
 function buildVtt(rec) {
   const body = rec.segments && rec.segments.length
     ? rec.segments.map((s, i) => `${i + 1}\n${toVttTime(s.start)} --> ${toVttTime(s.end)}\n${s.text}\n`).join('\n')
-    : `1\n00:00:00.000 --> 00:00:10.000\n${rec.transcript || ''}\n`;
+    : `1\n00:00:00.000 --> ${toVttTime(rec.duration || 10)}\n${rec.transcript || ''}\n`;
   return `WEBVTT\n\n${body}`;
 }
 
@@ -424,12 +464,27 @@ export async function exportAll(format = 'txt') {
   if (format === 'srt' || format === 'vtt') {
     const lines = [];
     let index = 1;
+    let offset = 0;
     sorted.forEach((r) => {
-      (r.segments || []).forEach((s) => {
+      const segs = r.segments || [];
+      const duration = Math.max(
+        Number(r.duration) || 0,
+        ...segs.map((s) => Number(s.end) || 0)
+      );
+      if (!segs.length && r.transcript) {
         const fmt = format === 'vtt' ? toVttTime : formatSrtTime;
-        lines.push(`${index}\n${fmt(s.start)} --> ${fmt(s.end)}\n${s.text}\n`);
+        lines.push(`${index}\n${fmt(offset)} --> ${fmt(offset + Math.max(1, duration))}\n${r.transcript}\n`);
         index += 1;
-      });
+      } else {
+        segs.forEach((s) => {
+          const fmt = format === 'vtt' ? toVttTime : formatSrtTime;
+          lines.push(
+            `${index}\n${fmt(offset + (Number(s.start) || 0))} --> ${fmt(offset + (Number(s.end) || 0))}\n${s.text}\n`
+          );
+          index += 1;
+        });
+      }
+      offset += Math.max(1, duration) + 1;
     });
     const header = format === 'vtt' ? 'WEBVTT\n\n' : '';
     downloadFile(

@@ -59,7 +59,13 @@ function openCacheDb() {
     };
     req.onsuccess = () => {
       const db = req.result;
-      db.onversionchange = () => db.close();
+      db.onversionchange = () => {
+        try {
+          db.close();
+        } finally {
+          cacheDbPromise = null;
+        }
+      };
       resolve(db);
     };
     req.onerror = () => reject(req.error || new Error('model-cache-open-failed'));
@@ -577,7 +583,10 @@ async function loadEngine() {
       mod.env.useBrowserCache = false;
       mod.env.useFSCache = false;
       return mod;
-    })();
+    })().catch((err) => {
+      enginePromise = null;
+      throw err;
+    });
   }
   return enginePromise;
 }
@@ -604,10 +613,12 @@ function toSimplified(text) {
   }
 }
 
-/** Collapses the repeated-token hallucination Whisper sometimes emits. */
+/** Collapses only unambiguous repeated-token hallucinations. */
 function filterHallucinations(text) {
   if (!text) return text;
-  return text.replace(/(.{2,}?)\1{2,}/g, '$1');
+  return text
+    .replace(/([\u4e00-\u9fff])\1{3,}/g, '$1')
+    .replace(/\b([\w]{1,8})(?:\s+\1\b){2,}/gi, '$1');
 }
 
 /** Adds a terminal punctuation mark when the model omitted one. */
@@ -626,44 +637,53 @@ function isDownloadableModel(id) {
   return !!id && (id.includes('whisper-small') || id.includes('large-v3-turbo'));
 }
 
-async function loadModel(modelId) {
+// The engine's model path/allow flags are global. Serialise pipeline loads so
+// an aborted switch cannot mutate them while another model is still loading.
+let pipelineLoadChain = Promise.resolve();
+
+async function loadModel(modelId, controller) {
   const { pipeline, env } = await loadEngine();
   await loadOpenCC();
 
-  const downloadable = isDownloadableModel(modelId);
-  env.allowLocalModels = !downloadable;
-  env.allowRemoteModels = downloadable;
-  if (!downloadable) {
-    env.localModelPath = MODELS_DIR.href;
-  }
+  const run = async () => {
+    if (controller && controller.signal.aborted) throw makeAbortError();
+    const downloadable = isDownloadableModel(modelId);
+    env.allowLocalModels = !downloadable;
+    env.allowRemoteModels = downloadable;
+    if (!downloadable) {
+      env.localModelPath = MODELS_DIR.href;
+    }
 
-  const files = new Map();
-  const pipelineInstance = await pipeline('automatic-speech-recognition', modelId, {
-    // Pin the data type and device so the shipped `_quantized` weights are
-    // always the ones that get loaded, regardless of WebGPU availability.
-    dtype: 'q8',
-    device: 'wasm',
-    quantized: true,
-    local_files_only: !downloadable,
-    progress_callback: (info) => {
-      if (info.status === 'progress' && info.total) {
-        files.set(info.file, { loaded: info.loaded, total: info.total });
-        let loaded = 0;
-        let total = 0;
-        files.forEach((f) => {
-          loaded += f.loaded;
-          total += f.total;
-        });
-        self.postMessage({ type: 'model-progress', loaded, total });
-      } else if (info.status === 'done') {
-        self.postMessage({ type: 'model-ready' });
-      } else if (info.status === 'initiate' && info.file) {
-        self.postMessage({ type: 'model-file', file: info.file });
-      }
-    },
-  });
+    const files = new Map();
+    return pipeline('automatic-speech-recognition', modelId, {
+      // Pin the data type and device so the shipped `_quantized` weights are
+      // always the ones that get loaded, regardless of WebGPU availability.
+      dtype: 'q8',
+      device: 'wasm',
+      quantized: true,
+      local_files_only: !downloadable,
+      progress_callback: (info) => {
+        if (info.status === 'progress' && info.total) {
+          files.set(info.file, { loaded: info.loaded, total: info.total });
+          let loaded = 0;
+          let total = 0;
+          files.forEach((f) => {
+            loaded += f.loaded;
+            total += f.total;
+          });
+          self.postMessage({ type: 'model-progress', loaded, total });
+        } else if (info.status === 'done') {
+          self.postMessage({ type: 'model-ready' });
+        } else if (info.status === 'initiate' && info.file) {
+          self.postMessage({ type: 'model-file', file: info.file });
+        }
+      },
+    });
+  };
 
-  return pipelineInstance;
+  const next = pipelineLoadChain.then(run, run);
+  pipelineLoadChain = next.catch(() => {});
+  return next;
 }
 
 function normaliseLanguage(language) {
@@ -702,12 +722,25 @@ async function transcribeAudio(audioData, language) {
 /* Message loop                                                       */
 /* ------------------------------------------------------------------ */
 
+let transcribeQueue = Promise.resolve();
+const cancelledTranscriptions = new Set();
+
+async function disposePipeline(pipe) {
+  if (!pipe || typeof pipe.dispose !== 'function') return;
+  try {
+    await pipe.dispose();
+  } catch (err) {
+    console.warn('Disposing ASR pipeline failed:', err);
+  }
+}
+
 self.addEventListener('message', async (event) => {
   const msg = event.data || {};
 
   switch (msg.type) {
     case 'load': {
       const token = ++loadToken;
+      const requestId = msg.requestId || token;
       if (loadAbort) {
         try {
           loadAbort.abort();
@@ -719,19 +752,27 @@ self.addEventListener('message', async (event) => {
       loadAbort = controller;
       const modelId = msg.modelId;
       try {
-        self.postMessage({ type: 'model-loading', modelId });
-        const pipe = await loadModel(modelId);
-        if (token !== loadToken || controller.signal.aborted) return;
+        self.postMessage({ type: 'model-loading', modelId, requestId });
+        const pipe = await loadModel(modelId, controller);
+        if (token !== loadToken || controller.signal.aborted) {
+          await disposePipeline(pipe);
+          return;
+        }
+        const previous = asrPipeline;
         asrPipeline = pipe;
         currentModelId = modelId;
-        self.postMessage({ type: 'loaded', modelId });
+        self.postMessage({ type: 'loaded', modelId, requestId });
+        if (previous && previous !== pipe) disposePipeline(previous);
       } catch (err) {
         if (token !== loadToken) return;
+        const previous = asrPipeline;
         asrPipeline = null;
         currentModelId = null;
+        await disposePipeline(previous);
         const aborted = controller.signal.aborted || isAbortError(err);
         self.postMessage({
           type: 'error',
+          requestId,
           code: aborted ? 'aborted' : 'load-failed',
           message: aborted ? 'aborted' : err?.message || String(err),
         });
@@ -751,35 +792,69 @@ self.addEventListener('message', async (event) => {
         }
         loadAbort = null;
       }
-      asrPipeline = null;
-      currentModelId = null;
-      self.postMessage({ type: 'error', code: 'aborted', message: 'aborted' });
+      // Do not post an error here: the main thread already settled this load
+      // locally, and a late error could reject a newer model load.
       break;
     }
 
     case 'transcribe': {
-      if (!asrPipeline) {
-        self.postMessage({ type: 'error', message: 'model-not-ready', id: msg.id });
-        return;
-      }
-      try {
-        const result = await transcribeAudio(msg.audioData, msg.language);
-        self.postMessage({ type: 'result', ...result, id: msg.id });
-      } catch (err) {
-        self.postMessage({ type: 'error', message: err?.message || String(err), id: msg.id });
-      }
+      const id = msg.id;
+      transcribeQueue = transcribeQueue
+        .then(async () => {
+          if (cancelledTranscriptions.delete(id)) {
+            self.postMessage({ type: 'cancelled', id });
+            return;
+          }
+          if (!asrPipeline) {
+            self.postMessage({ type: 'error', message: 'model-not-ready', id });
+            return;
+          }
+          try {
+            const result = await transcribeAudio(msg.audioData, msg.language);
+            if (cancelledTranscriptions.delete(id)) {
+              self.postMessage({ type: 'cancelled', id });
+              return;
+            }
+            self.postMessage({ type: 'result', ...result, id });
+          } catch (err) {
+            if (cancelledTranscriptions.delete(id)) {
+              self.postMessage({ type: 'cancelled', id });
+              return;
+            }
+            self.postMessage({ type: 'error', message: err?.message || String(err), id });
+          }
+        })
+        .catch((err) => console.error('Transcription queue failed:', err));
       break;
     }
 
     case 'cancel': {
-      self.postMessage({ type: 'cancelled', id: msg.id });
+      const ids = Array.isArray(msg.ids) ? msg.ids : msg.id ? [msg.id] : [];
+      ids.forEach((id) => cancelledTranscriptions.add(id));
+      if (ids.length) {
+        setTimeout(() => ids.forEach((id) => cancelledTranscriptions.delete(id)), 120000);
+      }
+      self.postMessage({ type: 'cancelled', ids });
       break;
     }
 
     case 'get-model-status': {
       const entries = await cacheEntries(msg.modelId);
       const total = entries.reduce((sum, entry) => sum + (entry.loaded || 0), 0);
-      const complete = entries.length > 0 && entries.every((entry) => entry.complete);
+      const required = [
+        'config.json',
+        'preprocessor_config.json',
+        'tokenizer.json',
+        'tokenizer_config.json',
+        'onnx/encoder_model_quantized.onnx',
+        'onnx/decoder_model_merged_quantized.onnx',
+      ];
+      const complete = entries.length > 0 && required.every((name) =>
+        entries.some((entry) => {
+          const url = String(entry.url || '').split(/[?#]/)[0];
+          return url.endsWith(`/${name}`) && entry.complete;
+        })
+      );
       self.postMessage({
         type: 'model-status',
         requestId: msg.requestId,
@@ -793,8 +868,18 @@ self.addEventListener('message', async (event) => {
     }
 
     case 'clear-model-cache': {
+      // Let an aborted/in-flight pipeline finish tearing down before deleting
+      // files, otherwise it could write new cache entries after the clear.
+      await pipelineLoadChain.catch(() => {});
       const modelId = msg.all ? null : msg.modelId || currentModelId;
       await clearModelCache(modelId);
+      if (!modelId || modelId === currentModelId) {
+        const old = asrPipeline;
+        asrPipeline = null;
+        currentModelId = null;
+        await disposePipeline(old);
+        self.postMessage({ type: 'unloaded' });
+      }
       self.postMessage({
         type: 'model-cache-cleared',
         requestId: msg.requestId,

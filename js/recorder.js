@@ -5,9 +5,23 @@
  *   - an AudioWorklet that produces 16 kHz mono PCM for transcription
  *     (incremental, O(n) over the length of the recording);
  *   - a MediaRecorder that produces a compact WebM/Opus file for storage and
- *     playback.
+ *     playback. Compressed chunks are handed to `onChunk` immediately so the
+ *     caller can persist them while recording.
  */
 import { AUDIO } from './config.js';
+
+/** Best supported compressed MIME type for the recording archive. */
+export function preferredRecordingMimeType() {
+  if (typeof MediaRecorder === 'undefined' || !MediaRecorder.isTypeSupported) return '';
+  const candidates = [
+    'audio/webm;codecs=opus',
+    'audio/webm',
+    'audio/mp4;codecs=mp4a.40.2',
+    'audio/mp4',
+    'audio/ogg;codecs=opus',
+  ];
+  return candidates.find((type) => MediaRecorder.isTypeSupported(type)) || '';
+}
 
 export class Recorder {
   constructor() {
@@ -28,11 +42,20 @@ export class Recorder {
     this.sampleCount = 0;
 
     this.onAudio = null;
+    this.onChunk = null;
     this.onStop = null;
+    this.onError = null;
     this.onAnalyser = null;
 
     this._chunks = [];
     this._stopHandled = false;
+    this._stopPromise = null;
+    this._stopResolve = null;
+    this._stopTimer = null;
+    this._flushResolve = null;
+    this._flushId = 0;
+    this._error = null;
+    this._result = null;
     this._analyserTimer = null;
   }
 
@@ -49,6 +72,12 @@ export class Recorder {
     if (!this.supported) throw new Error('unsupported');
 
     this._stopHandled = false;
+    this._stopPromise = null;
+    this._stopResolve = null;
+    this._stopTimer = null;
+    this._flushResolve = null;
+    this._error = null;
+    this._result = null;
     this._chunks = [];
     this.sampleCount = 0;
     this.pausedMs = 0;
@@ -99,6 +128,10 @@ export class Recorder {
       });
       this.workletNode.port.onmessage = (e) => {
         const data = e.data;
+        if (data && data.type === 'flushed') {
+          if (this._flushResolve) this._flushResolve();
+          return;
+        }
         if (!data || !data.length) return;
         this.sampleCount += data.length;
         if (this.onAudio) this.onAudio(data);
@@ -129,23 +162,42 @@ export class Recorder {
   }
 
   _startMediaRecorder() {
-    const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-      ? 'audio/webm;codecs=opus'
-      : MediaRecorder.isTypeSupported('audio/webm')
-        ? 'audio/webm'
-        : '';
+    const mimeType = preferredRecordingMimeType();
+    const options = {
+      ...(mimeType ? { mimeType } : {}),
+      audioBitsPerSecond: AUDIO.recordingBitsPerSecond,
+    };
     try {
-      this.mediaRecorder = mimeType
-        ? new MediaRecorder(this.stream, { mimeType })
-        : new MediaRecorder(this.stream);
+      this.mediaRecorder = new MediaRecorder(this.stream, options);
     } catch {
       this.mediaRecorder = new MediaRecorder(this.stream);
     }
     this.mediaRecorder.ondataavailable = (e) => {
-      if (e.data && e.data.size > 0) this._chunks.push(e.data);
+      if (!e.data || e.data.size === 0) return;
+      this._chunks.push(e.data);
+      if (!this.onChunk) return;
+      try {
+        const pending = this.onChunk(e.data);
+        if (pending && typeof pending.catch === 'function') {
+          pending.catch((err) => console.warn('保存录音分块失败:', err));
+        }
+      } catch (err) {
+        console.warn('保存录音分块失败:', err);
+      }
     };
-    this.mediaRecorder.onstop = () => this._handleStop();
-    this.mediaRecorder.onerror = () => this._handleStop();
+    this.mediaRecorder.onstart = () => {
+      this._error = null;
+    };
+    this.mediaRecorder.onstop = () => {
+      this._resolveStopWait();
+      this._handleStop();
+    };
+    this.mediaRecorder.onerror = (event) => {
+      this._error = (event && event.error) || new Error('recorder-failed');
+      this._resolveStopWait();
+      if (this.onError) this.onError(this._error);
+      this._handleStop();
+    };
     this.mediaRecorder.start(1000);
   }
 
@@ -178,33 +230,89 @@ export class Recorder {
     this.isPaused = false;
   }
 
+  /** Stops capture, flushes the worklet and resolves the final audio blob. */
   stop() {
-    if (this._stopHandled) return;
+    if (this._stopHandled) return Promise.resolve(this._result);
+    if (this._stopPromise) return this._stopPromise;
+    this._stopPromise = this._stopInternal();
+    return this._stopPromise;
+  }
+
+  async _stopInternal() {
+    await this._flushWorklet();
     if (this.mediaRecorder && this.mediaRecorder.state !== 'inactive') {
-      try {
-        this.mediaRecorder.stop();
-        return;
-      } catch {
-        /* fall through */
-      }
+      await new Promise((resolve) => {
+        this._stopResolve = resolve;
+        this._stopTimer = setTimeout(() => this._resolveStopWait(), 3000);
+        try {
+          this.mediaRecorder.stop();
+        } catch {
+          this._resolveStopWait();
+        }
+      });
     }
-    this._handleStop();
+    return this._handleStop();
+  }
+
+  _resolveStopWait() {
+    if (this._stopTimer) {
+      clearTimeout(this._stopTimer);
+      this._stopTimer = null;
+    }
+    if (!this._stopResolve) return;
+    const resolve = this._stopResolve;
+    this._stopResolve = null;
+    resolve();
+  }
+
+  _flushWorklet() {
+    if (!this.workletNode || !this.audioContext || this.audioContext.state === 'closed') {
+      return Promise.resolve();
+    }
+    if (this.audioContext.state === 'suspended') {
+      this.audioContext.resume().catch(() => {});
+    }
+    const id = ++this._flushId;
+    return new Promise((resolve) => {
+      let timer = null;
+      const done = () => {
+        if (this._flushResolve !== done) return;
+        this._flushResolve = null;
+        if (timer) clearTimeout(timer);
+        resolve();
+      };
+      this._flushResolve = done;
+      timer = setTimeout(done, 400);
+      try {
+        this.workletNode.port.postMessage({ type: 'flush', id });
+      } catch {
+        done();
+      }
+    });
   }
 
   _handleStop() {
-    if (this._stopHandled) return;
+    if (this._stopHandled) return this._result;
     this._stopHandled = true;
 
     const type = this.mediaRecorder && this.mediaRecorder.mimeType
       ? this.mediaRecorder.mimeType
       : 'audio/webm';
     const blob = this._chunks.length ? new Blob(this._chunks, { type }) : null;
+    const error = this._error;
+    this._result = { blob, error };
+    this._chunks = [];
 
     this._cleanup();
-    if (this.onStop) this.onStop(blob);
+    if (this.onStop) this.onStop(blob, error);
+    return this._result;
   }
 
   _cleanup() {
+    if (this._stopTimer) {
+      clearTimeout(this._stopTimer);
+      this._stopTimer = null;
+    }
     if (this._analyserTimer) {
       clearInterval(this._analyserTimer);
       this._analyserTimer = null;
@@ -226,10 +334,49 @@ export class Recorder {
       this.audioContext.close().catch(() => {});
       this.audioContext = null;
     }
+    if (this.mediaRecorder) {
+      const recorder = this.mediaRecorder;
+      recorder.ondataavailable = null;
+      recorder.onstart = null;
+      recorder.onstop = null;
+      recorder.onerror = null;
+      try {
+        if (recorder.state !== 'inactive') recorder.stop();
+      } catch {
+        /* ignore */
+      }
+      this.mediaRecorder = null;
+    }
     this.analyser = null;
-    this.mediaRecorder = null;
     this.isRecording = false;
     this.isPaused = false;
+  }
+
+  /** Drops the retained final blob once the caller has persisted it. */
+  releaseResult() {
+    this._result = null;
+  }
+
+  /** Tears down a partially-started recorder without producing a result. */
+  cancel() {
+    const recorder = this.mediaRecorder;
+    if (recorder) {
+      recorder.ondataavailable = null;
+      recorder.onstart = null;
+      recorder.onstop = null;
+      recorder.onerror = null;
+      try {
+        if (recorder.state !== 'inactive') recorder.stop();
+      } catch {
+        /* ignore */
+      }
+    }
+    this._chunks = [];
+    this._result = null;
+    this._stopHandled = true;
+    this._stopPromise = null;
+    this._resolveStopWait();
+    this._cleanup();
   }
 
   /** Seconds of audio captured so far (excluding paused time). */
